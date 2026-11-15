@@ -226,6 +226,19 @@ def load_funding_rates(
     return df
 
 
+def _closed_bar_position(ts_array: np.ndarray, at: np.datetime64, timeframe: str) -> int:
+    """Return the end index of candles fully closed by decision time ``at``.
+
+    Candle timestamps denote interval starts. Using the opening timestamp
+    would expose the final OHLC of a still forming higher-timeframe candle.
+    """
+    seconds = {"1m": 60, "3m": 180, "5m": 300, "15m": 900,
+               "1h": 3600, "4h": 14400, "1d": 86400}.get(timeframe)
+    if seconds is None:
+        raise ValueError(f"Unsupported candle timeframe: {timeframe}")
+    return int(np.searchsorted(ts_array, at - np.timedelta64(seconds, "s"), side="right"))
+
+
 # ---------------------------------------------------------------------------
 # ATR helper (pure pandas, no DB calls)
 # ---------------------------------------------------------------------------
@@ -715,7 +728,7 @@ def run_backtest(
                 if htf_1h_ri is None:
                     continue
                 ts_1h_r = htf_1h_ri["ts"]
-                h1_pos_r = np.searchsorted(ts_1h_r, bar_ts_naive, side="right")
+                h1_pos_r = _closed_bar_position(ts_1h_r, bar_ts_naive, "1h")
                 start_1h_r = max(0, h1_pos_r - 500)
                 df_1h_r = htf_1h_ri["df"].iloc[start_1h_r:h1_pos_r]
                 if len(df_1h_r) >= 100:
@@ -734,7 +747,7 @@ def run_backtest(
                 if htf_1h_gi is None:
                     continue
                 ts_1h_gv = htf_1h_gi["ts"]
-                h1_pos_gv = np.searchsorted(ts_1h_gv, bar_ts_naive, side="right")
+                h1_pos_gv = _closed_bar_position(ts_1h_gv, bar_ts_naive, "1h")
                 start_1h_gv = max(0, h1_pos_gv - 500)
                 df_1h_gv = htf_1h_gi["df"].iloc[start_1h_gv:h1_pos_gv]
                 if len(df_1h_gv) >= 60:
@@ -803,7 +816,7 @@ def run_backtest(
                 htf_1h_info_gate = htf_1h_idx_map.get(inst.id)
                 if htf_1h_info_gate is not None:
                     ts_1h_g = htf_1h_info_gate["ts"]
-                    h1_pos_g = np.searchsorted(ts_1h_g, bar_ts_naive, side="right")
+                    h1_pos_g = _closed_bar_position(ts_1h_g, bar_ts_naive, "1h")
                     start_1h_g = max(0, h1_pos_g - 100)
                     df_1h_gate = htf_1h_info_gate["df"].iloc[start_1h_g:h1_pos_g]
                     if len(df_1h_gate) >= 30:
@@ -820,7 +833,7 @@ def run_backtest(
                 htf_1h_info_thr = htf_1h_idx_map.get(inst.id)
                 if htf_1h_info_thr is not None:
                     ts_1h_t = htf_1h_info_thr["ts"]
-                    h1_pos_t = np.searchsorted(ts_1h_t, bar_ts_naive, side="right")
+                    h1_pos_t = _closed_bar_position(ts_1h_t, bar_ts_naive, "1h")
                     start_1h_t = max(0, h1_pos_t - 100)
                     df_1h_thr = htf_1h_info_thr["df"].iloc[start_1h_t:h1_pos_t]
                     if len(df_1h_thr) >= 30:
@@ -847,7 +860,7 @@ def run_backtest(
             htf_info = htf_idx_map.get(inst.id)
             if htf_info is not None:
                 ts_htf = htf_info["ts"]
-                htf_pos = np.searchsorted(ts_htf, bar_ts_naive, side="right")
+                htf_pos = _closed_bar_position(ts_htf, bar_ts_naive, htf)
                 start_htf = max(0, htf_pos - lookback_bars)
                 df_htf_slice = htf_info["df"].iloc[start_htf:htf_pos]
             else:
@@ -857,7 +870,7 @@ def run_backtest(
             htf_1h_info = htf_1h_idx_map.get(inst.id)
             if htf_1h_info is not None:
                 ts_1h = htf_1h_info["ts"]
-                h1_pos = np.searchsorted(ts_1h, bar_ts_naive, side="right")
+                h1_pos = _closed_bar_position(ts_1h, bar_ts_naive, "1h")
                 start_1h = max(0, h1_pos - lookback_bars)
                 df_htf_1h_slice = htf_1h_info["df"].iloc[start_1h:h1_pos]
             else:
