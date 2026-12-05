@@ -68,6 +68,7 @@ from risk.notifications import (
     notify_risk_event, notify_error,
 )
 from execution.ml_entry_filter import load_model, predict_entry_success_probability
+from execution import eudy_ai_shadow
 from execution.ai_entry_gate import evaluate_ai_entry_gate
 from execution.ai_exit_gate import evaluate_ai_exit_gate
 from execution import eudy_stops
@@ -6801,7 +6802,7 @@ def _attempt_entry_open(
     account_alias: str,
     account_service: str,
     positions_snapshot: list[dict] | None = None,
-    decision_trace: dict[str, str] | None = None,
+    decision_trace: dict[str, Any] | None = None,
 ) -> tuple[int, float]:
     def _deny(reason: str) -> tuple[int, float]:
         if decision_trace is not None:
@@ -7341,80 +7342,32 @@ def _attempt_entry_open(
             )
         return _deny("entry_volume_insufficient" if volume_ratio is None else "entry_volume_below_min")
 
-    ai_market_fp = _ai_entry_market_fingerprint(
-        symbol=inst.symbol,
-        strategy_name=strategy_name,
-        signal_direction=signal_direction,
-        session_name=current_session,
-        sig_score=sig_score,
-        atr=atr,
-        spread_bps=spread_bps_selected,
-        sl_pct=sl_pct,
-        sig_payload=sig_payload if isinstance(sig_payload, dict) else {},
-    )
-    ai_market_fp_coarse = _ai_entry_market_fingerprint(
-        symbol=inst.symbol,
-        strategy_name=strategy_name,
-        signal_direction=signal_direction,
-        session_name=current_session,
-        sig_score=sig_score,
-        atr=atr,
-        spread_bps=spread_bps_selected,
-        sl_pct=sl_pct,
-        sig_payload=sig_payload if isinstance(sig_payload, dict) else {},
-        coarse=True,
-    )
-    ai_retry_suppressed, ai_retry_reason = _ai_entry_should_suppress_retry(
-        account_alias=account_alias,
-        account_service=account_service,
-        symbol=inst.symbol,
-        strategy_name=strategy_name,
-        signal_direction=signal_direction,
-        market_fingerprint=ai_market_fp,
-        market_fingerprint_coarse=ai_market_fp_coarse,
-    )
-    if not ai_retry_suppressed:
-        ai_retry_suppressed, ai_retry_reason = _ai_entry_should_suppress_retry_from_feedback(
-            account_alias=account_alias,
-            account_service=account_service,
+    ai_risk_mult = 1.0
+    if not eudy_ai_shadow.enabled(account_alias, account_service):
+        ai_market_fp = _ai_entry_market_fingerprint(
             symbol=inst.symbol,
             strategy_name=strategy_name,
             signal_direction=signal_direction,
             session_name=current_session,
             sig_score=sig_score,
+            atr=atr,
             spread_bps=spread_bps_selected,
-            market_fingerprint=ai_market_fp,
-            market_fingerprint_coarse=ai_market_fp_coarse,
+            sl_pct=sl_pct,
+            sig_payload=sig_payload if isinstance(sig_payload, dict) else {},
         )
-    if ai_retry_suppressed:
-        logger.info(
-            "AI gate retry suppressed on %s: unchanged market conditions (reason=%s)",
-            inst.symbol,
-            ai_retry_reason or "ai_reject_cached",
+        ai_market_fp_coarse = _ai_entry_market_fingerprint(
+            symbol=inst.symbol,
+            strategy_name=strategy_name,
+            signal_direction=signal_direction,
+            session_name=current_session,
+            sig_score=sig_score,
+            atr=atr,
+            spread_bps=spread_bps_selected,
+            sl_pct=sl_pct,
+            sig_payload=sig_payload if isinstance(sig_payload, dict) else {},
+            coarse=True,
         )
-        return _deny(f"ai_retry_suppressed:{ai_retry_reason or 'ai_reject_cached'}")
-
-    ai_risk_mult = 1.0
-    ai_allow, ai_risk_mult, ai_reason, ai_meta = evaluate_ai_entry_gate(
-        account_ai_enabled=account_ai_enabled,
-        account_ai_config_id=account_ai_config_id,
-        account_owner_id=account_owner_id,
-        account_alias=account_alias,
-        account_service=account_service,
-        symbol=inst.symbol,
-        strategy_name=strategy_name,
-        signal_direction=signal_direction,
-        sig_score=sig_score,
-        atr=atr,
-        spread_bps=spread_bps_selected,
-        sl_pct=sl_pct,
-        session_name=current_session,
-        sig_payload=sig_payload if isinstance(sig_payload, dict) else {},
-        market_fingerprint=ai_market_fp,
-        market_fingerprint_coarse=ai_market_fp_coarse,
-    )
-    if not ai_allow:
-        _ai_entry_mark_rejected(
+        ai_retry_suppressed, ai_retry_reason = _ai_entry_should_suppress_retry(
             account_alias=account_alias,
             account_service=account_service,
             symbol=inst.symbol,
@@ -7422,30 +7375,79 @@ def _attempt_entry_open(
             signal_direction=signal_direction,
             market_fingerprint=ai_market_fp,
             market_fingerprint_coarse=ai_market_fp_coarse,
-            reason=ai_reason,
         )
-        logger.info(
-            "AI gate blocked entry on %s: reason=%s cfg=%s",
-            inst.symbol,
-            ai_reason,
-            ai_meta.get("cfg_alias", "n/a"),
+        if not ai_retry_suppressed:
+            ai_retry_suppressed, ai_retry_reason = _ai_entry_should_suppress_retry_from_feedback(
+                account_alias=account_alias,
+                account_service=account_service,
+                symbol=inst.symbol,
+                strategy_name=strategy_name,
+                signal_direction=signal_direction,
+                session_name=current_session,
+                sig_score=sig_score,
+                spread_bps=spread_bps_selected,
+                market_fingerprint=ai_market_fp,
+                market_fingerprint_coarse=ai_market_fp_coarse,
+            )
+        if ai_retry_suppressed:
+            logger.info(
+                "AI gate retry suppressed on %s: unchanged market conditions (reason=%s)",
+                inst.symbol,
+                ai_retry_reason or "ai_reject_cached",
+            )
+            return _deny(f"ai_retry_suppressed:{ai_retry_reason or 'ai_reject_cached'}")
+
+        ai_allow, ai_risk_mult, ai_reason, ai_meta = evaluate_ai_entry_gate(
+            account_ai_enabled=account_ai_enabled,
+            account_ai_config_id=account_ai_config_id,
+            account_owner_id=account_owner_id,
+            account_alias=account_alias,
+            account_service=account_service,
+            symbol=inst.symbol,
+            strategy_name=strategy_name,
+            signal_direction=signal_direction,
+            sig_score=sig_score,
+            atr=atr,
+            spread_bps=spread_bps_selected,
+            sl_pct=sl_pct,
+            session_name=current_session,
+            sig_payload=sig_payload if isinstance(sig_payload, dict) else {},
+            market_fingerprint=ai_market_fp,
+            market_fingerprint_coarse=ai_market_fp_coarse,
         )
-        return _deny(f"ai_entry_gate:{ai_reason}")
-    _ai_entry_clear_reject_cache(
-        account_alias=account_alias,
-        account_service=account_service,
-        symbol=inst.symbol,
-        strategy_name=strategy_name,
-        signal_direction=signal_direction,
-    )
-    if ai_risk_mult < 1.0:
-        logger.info(
-            "AI gate risk reduction on %s: risk_mult=%.3f reason=%s",
-            inst.symbol,
-            ai_risk_mult,
-            ai_reason,
+        if not ai_allow:
+            _ai_entry_mark_rejected(
+                account_alias=account_alias,
+                account_service=account_service,
+                symbol=inst.symbol,
+                strategy_name=strategy_name,
+                signal_direction=signal_direction,
+                market_fingerprint=ai_market_fp,
+                market_fingerprint_coarse=ai_market_fp_coarse,
+                reason=ai_reason,
+            )
+            logger.info(
+                "AI gate blocked entry on %s: reason=%s cfg=%s",
+                inst.symbol,
+                ai_reason,
+                ai_meta.get("cfg_alias", "n/a"),
+            )
+            return _deny(f"ai_entry_gate:{ai_reason}")
+        _ai_entry_clear_reject_cache(
+            account_alias=account_alias,
+            account_service=account_service,
+            symbol=inst.symbol,
+            strategy_name=strategy_name,
+            signal_direction=signal_direction,
         )
-    ai_risk_mult = max(0.0, min(float(ai_risk_mult), 1.0))
+        if ai_risk_mult < 1.0:
+            logger.info(
+                "AI gate risk reduction on %s: risk_mult=%.3f reason=%s",
+                inst.symbol,
+                ai_risk_mult,
+                ai_reason,
+            )
+        ai_risk_mult = max(0.0, min(float(ai_risk_mult), 1.0))
     regime_mult, regime_blocked, regime_reason = _regime_directional_risk_mult(
         inst.symbol,
         signal_direction,
@@ -7999,6 +8001,16 @@ def _attempt_entry_open(
         if daily_slot_reservation is not None:
             _release_daily_trade_slot(daily_slot_reservation)
         raise
+
+    # Only candidates reaching the actual order submission boundary pass every local guard.
+    if decision_trace is not None and eudy_ai_shadow.enabled(account_alias, account_service):
+        try:
+            decision_trace["shadow_candidate"] = eudy_ai_shadow.candidate(
+                inst, sig, side, sig_score, last_price, sl_price, tp_price, notional_order, atr,
+                spread_bps_selected, market_info, current_session, btc_lead_state,
+            )
+        except Exception as exc:
+            logger.warning("Eudy shadow candidate unavailable (%s)", type(exc).__name__)
 
     entry_order_filled = False
     try:
@@ -8829,7 +8841,8 @@ def _manage_open_position(
 
     # AI-assisted early TP exit (conservative): only near TP, never increases risk.
     if (
-        get_runtime_bool(
+        not eudy_ai_shadow.enabled(account_alias, account_service)
+        and get_runtime_bool(
             "AI_EXIT_GATE_ENABLED",
             bool(getattr(settings, "AI_EXIT_GATE_ENABLED", True)),
         )
@@ -9460,6 +9473,7 @@ def execute_orders():
     except Exception:
         positions_snapshot = []
     cycle_pending_corr_entries: list[dict[str, Any]] = []
+    shadow_candidates = []
 
     # ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ 1. Sync positions for admin visibility ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬
     _sync_positions(adapter, positions=positions_snapshot, balance_assets=balance_assets)
@@ -9682,7 +9696,7 @@ def execute_orders():
             positions_snapshot,
             cycle_pending_corr_entries,
         )
-        entry_decision_trace: dict[str, str] = {}
+        entry_decision_trace: dict[str, Any] = {}
         placed_delta, cycle_notional_delta = _attempt_entry_open(
             adapter=adapter,
             inst=inst,
@@ -9739,6 +9753,10 @@ def execute_orders():
             positions_snapshot=corr_positions_snapshot,
             decision_trace=entry_decision_trace,
         )
+        candidate = entry_decision_trace.get("shadow_candidate")
+        if candidate is not None:
+            candidate["placed"] = placed_delta > 0
+            shadow_candidates.append(candidate)
         if placed_delta <= 0:
             _record_eudy_entry_block(
                 inst=inst,
@@ -9762,4 +9780,11 @@ def execute_orders():
             )
 
     _release_task_lock(lock_client, lock_key, lock_token)
+    if shadow_candidates and risk_ns == eudy_ai_shadow.NAMESPACE:
+        eudy_ai_shadow.save_cycle(shadow_candidates, session_now, total_notional, equity_usdt)
     return f"orders_placed={placed}"
+
+
+@shared_task(ignore_result=True)
+def rank_eudy_shadow():
+    return eudy_ai_shadow.process_one()

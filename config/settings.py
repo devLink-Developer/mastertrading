@@ -2213,7 +2213,9 @@ CELERY_DLQ_MAXLEN = max(100, int(os.getenv("CELERY_DLQ_MAXLEN", "2000")))
 CELERY_NOTIFY_ON_FAILURE = os.getenv("CELERY_NOTIFY_ON_FAILURE", "true").lower() == "true"
 
 # Queue routing: trading tasks get priority over market data
+EUDY_AI_SHADOW_ENABLED = os.getenv("EUDY_AI_SHADOW_ENABLED", "false").lower() == "true"
 CELERY_TASK_ROUTES = {
+    "execution.tasks.rank_eudy_shadow": {"queue": "ml"},
     "signals.tasks.run_signal_engine": {"queue": "trading"},
     "signals.tasks.run_trend_engine": {"queue": "trading"},
     "signals.tasks.run_meanrev_engine": {"queue": "trading"},
@@ -2272,6 +2274,12 @@ CELERY_BEAT_SCHEDULE = {
         "schedule": MARKETDATA_POLL_INTERVAL,
     },
 }
+
+if EUDY_AI_SHADOW_ENABLED:
+    CELERY_BEAT_SCHEDULE["eudy-shadow-rank"] = {
+        "task": "execution.tasks.rank_eudy_shadow", "schedule": 10.0,
+        "options": {"queue": "ml", "expires": 10},
+    }
 
 if PERFORMANCE_REPORT_ENABLED:
     # Runtime scheduling is controlled in risk.tasks.send_performance_report

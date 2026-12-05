@@ -628,7 +628,7 @@ class EudyRecoveryIntegrationTests(TestCase):
         self.assertEqual(result, (0, 0.0))
         self.assertEqual(trace["block_reason"], "account_or_risk_gate")
 
-    def _attempt_min_qty_entry(self, *, account_alias: str, min_qty: float):
+    def _attempt_min_qty_entry(self, *, account_alias: str, min_qty: float, account_service="trading"):
         sig = Signal.objects.create(
             instrument=self.inst,
             strategy="alloc_long",
@@ -758,12 +758,31 @@ class EudyRecoveryIntegrationTests(TestCase):
                 account_ai_config_id=None,
                 account_owner_id=None,
                 account_alias=account_alias,
-                account_service="trading",
+                account_service=account_service,
                 positions_snapshot=[],
                 decision_trace=trace,
             )
 
         return result, trace, sent_orders
+
+    @override_settings(
+        EUDY_EXPLORATION_MIN_QTY_ABSOLUTE_CAP_OVERRIDE_ENABLED=True,
+        MIN_QTY_RISK_ABSOLUTE_CAP_ENABLED=True, MIN_QTY_RISK_ABSOLUTE_CAP_PCT=0.003,
+        MIN_QTY_DYNAMIC_ALLOWLIST_ENABLED=True, MIN_QTY_DYNAMIC_ALLOWLIST_WATCH_MULTIPLIER=2.0,
+        MIN_QTY_DYNAMIC_ALLOWLIST_BLOCK_MULTIPLIER=3.0, SIGNAL_COOLDOWN_MINUTES=0,
+        PER_INSTRUMENT_COOLDOWN={}, SHADOW_TRADING_ENABLED=False,
+    )
+    def test_shadow_observes_same_entry_size_and_stop(self):
+        def run(shadow_enabled):
+            with self.settings(EUDY_AI_SHADOW_ENABLED=shadow_enabled), patch("execution.tasks.eudy_stops.protect") as stop:
+                result, trace, orders = self._attempt_min_qty_entry(account_alias="eudy", min_qty=0.2, account_service="bingx")
+                self.assertEqual(result,(1,2.0))
+                return trace, orders, stop.call_args.args[1:5], stop.call_args.args[6:8]
+        baseline = run(False)
+        observed = run(True)
+        self.assertEqual(baseline[1:], observed[1:])
+        self.assertNotIn("shadow_candidate", baseline[0])
+        self.assertEqual(observed[0]["shadow_candidate"]["notional"], 2.0)
 
     @override_settings(
         EUDY_EXPLORATION_MIN_QTY_ABSOLUTE_CAP_OVERRIDE_ENABLED=True,
