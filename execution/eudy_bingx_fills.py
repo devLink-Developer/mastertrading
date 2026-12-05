@@ -94,8 +94,9 @@ def verified_stop_fill(adapter, symbol, context, stop_id, *, position_bound=Fals
             return None
         side = "sell" if context["side"] == "buy" else "buy"
         pos_side = "long" if context["side"] == "buy" else "short"
+        hedge_close = position_bound and _position_side(order) == pos_side and str(raw.get("side", "")).lower() == side
         if (raw.get("type") not in {"STOP", "STOP_MARKET", "TRIGGER_MARKET", "STOP_LOSS", "STOP_LOSS_MARKET"}
-                or not _reduce_only(order) or _position_side(order) not in {pos_side, "both"}
+                or not (_reduce_only(order) or hedge_close) or _position_side(order) not in {pos_side, "both"}
                 or _symbol(order.get("symbol")) != _symbol(symbol) or order.get("side") != side):
             return None
         fill = resolve_close_evidence(adapter, symbol, context["requested_qty"], order_id=child_id,

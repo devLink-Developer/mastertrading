@@ -83,6 +83,14 @@ class EudyStopEvidenceTests(TestCase):
         self.client.swapV2PrivateGetUserIncome.return_value["data"] *= 2
         self.assertEqual(with_settled_fee(self.adapter,"LINKUSDT",fill,opening=False).fee,Decimal("0.001051"))
 
+    def test_hedge_close_requires_stored_parent_id_and_explicit_opposite_leg(self):
+        self.order.update(reduceOnly=False)
+        self.order["info"]["side"]="BUY"
+        self.assertIsNone(verified_stop_fill(self.adapter,"LINKUSDT",self.context,"parent"))
+        self.assertTrue(verified_stop_fill(self.adapter,"LINKUSDT",self.context,"parent",position_bound=True))
+        self.order["info"]["positionSide"]="LONG"
+        self.assertIsNone(verified_stop_fill(self.adapter,"LINKUSDT",self.context,"parent",position_bound=True))
+
     def test_historical_settlement_requires_both_fee_ids_and_expected_net(self):
         expected = Decimal("-0.00000375")
         report = SimpleNamespace(pnl_abs=expected, accounting_details={"protective_order_id":"parent",

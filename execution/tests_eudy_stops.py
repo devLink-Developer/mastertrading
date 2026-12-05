@@ -144,7 +144,7 @@ class EudyProtectTests(SimpleTestCase):
 
     def test_crossed_exit_after_timeout_does_not_repeat_partial_order(self):
         self.adapter.client.fetch_open_orders.return_value = []
-        self.adapter.client.fetch_closed_orders.return_value = []
+        self.adapter.client.fetch_canceled_and_closed_orders.return_value = []
         self.qty = 1.5
         key = eudy_stops.client_id("close", "LINKUSDT", "sell", "origin")
         partial = {"id": "market", "clientOrderId": key, "amount": 1.5, "filled": 1,
@@ -189,7 +189,8 @@ class EudyProtectTests(SimpleTestCase):
                  "info": {"orderId": "partial", "origQty": 4, "executedQty": 1.5, "avgPrice": 7.02,
                           "status": "CANCELED"}}
         self.adapter.client.fetch_open_orders.return_value = []
-        self.adapter.client.fetch_closed_orders.return_value = [prior]
+        self.adapter.client.fetch_closed_orders.return_value = []
+        self.adapter.client.fetch_canceled_and_closed_orders.return_value = [prior]
         self.qty = 2.5
         def close(*args, **kwargs):
             self.assertEqual(args[3], 2.5)

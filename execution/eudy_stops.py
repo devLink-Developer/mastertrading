@@ -78,7 +78,7 @@ def client_id(*parts):
 def find_submitted_order(adapter, symbol, client_order_id):
     """Recover an ambiguous acknowledgement by exact client ID only."""
     mapped = adapter._map_symbol(symbol)
-    for fetch in (adapter.client.fetch_open_orders, adapter.client.fetch_closed_orders):
+    for fetch in (adapter.client.fetch_open_orders, adapter.client.fetch_canceled_and_closed_orders):
         orders = fetch(mapped, limit=100)
         if not isinstance(orders, list):
             raise ValueError("missing order lookup snapshot")
