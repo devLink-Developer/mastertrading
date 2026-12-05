@@ -782,6 +782,7 @@ class EudyRecoveryIntegrationTests(TestCase):
         observed = run(True)
         self.assertEqual(baseline[1:], observed[1:])
         self.assertNotIn("shadow_candidate", baseline[0])
+        self.assertIs(observed[0]["shadow_acknowledged"], True)
         self.assertEqual(observed[0]["shadow_candidate"]["notional"], 2.0)
 
     @override_settings(

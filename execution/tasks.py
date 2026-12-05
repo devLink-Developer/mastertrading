@@ -8022,6 +8022,11 @@ def _attempt_entry_open(
             }
         resp = adapter.create_order(symbol, side, "market", float(order.qty), params=order_params)
         entry_order_filled = True
+        # Keep the exchange acknowledgement even if a later stop or notification fails.
+        if decision_trace is not None and "shadow_candidate" in decision_trace and isinstance(resp, dict):
+            ack_id = resp.get("id") or resp.get("orderId") or (resp.get("info") or {}).get("orderId")
+            rejected = str(resp.get("status") or "").lower() in {"rejected","expired","canceled","cancelled"}
+            decision_trace["shadow_acknowledged"] = bool(ack_id) and not rejected
         order.status = Order.OrderStatus.FILLED
         order.exchange_order_id = resp.get("id") or resp.get("orderId", "")
         order.raw_response = resp
@@ -9754,8 +9759,8 @@ def execute_orders():
             decision_trace=entry_decision_trace,
         )
         candidate = entry_decision_trace.get("shadow_candidate")
-        if candidate is not None:
-            candidate["placed"] = placed_delta > 0
+        if candidate is not None and entry_decision_trace.get("shadow_acknowledged"):
+            candidate["placed"] = True
             shadow_candidates.append(candidate)
         if placed_delta <= 0:
             _record_eudy_entry_block(

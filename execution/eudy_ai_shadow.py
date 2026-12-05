@@ -139,7 +139,10 @@ def process_one():
             else:
                 rows = data["candidates"]
                 data["strength_pick"] = _relative_moves(rows, parse_datetime(data["asof"]))
-                if timezone.now() >= expires:
+                if data["strength_pick"] is None or data["gross_exposure_pct"] is None:
+                    status, data["api_cost_usd"] = "unavailable", 0
+                    data["unavailable_reason"] = "insufficient_comparison_inputs"
+                elif timezone.now() >= expires:
                     status, data["api_cost_usd"] = "expired", 0
                 else:
                     data["requested_at"] = timezone.now().isoformat()

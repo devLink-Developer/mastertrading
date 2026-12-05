@@ -58,6 +58,14 @@ class EudyShadowTests(TestCase):
         self.assertAlmostEqual(data["api_cost_usd"],.000225)
         self.assertEqual(self.state(),before)
 
+    def test_incomplete_comparison_is_not_billed(self):
+        self.rows[0]["fee_bps"]=None
+        shadow.save_cycle(self.rows,self.start,10,100)
+        with patch.object(shadow,"_ask") as ask:
+            self.assertEqual(shadow.process_one(),"unavailable")
+            ask.assert_not_called()
+        self.assertEqual(AiFeedbackEvent.objects.get().payload_json["api_cost_usd"],0)
+
     def test_timeout_or_out_of_credit_does_not_retry_or_change_trading(self):
         before=self.state()
         request=httpx.Request("POST","https://api.openai.com/v1/responses")
