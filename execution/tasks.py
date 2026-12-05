@@ -70,6 +70,8 @@ from risk.notifications import (
 from execution.ml_entry_filter import load_model, predict_entry_success_probability
 from execution.ai_entry_gate import evaluate_ai_entry_gate
 from execution.ai_exit_gate import evaluate_ai_exit_gate
+from execution import eudy_stops
+from execution.eudy_stop_evidence import is_eudy_bingx
 from execution.eudy_recovery import (
     eudy_exploration_risk_integrity_allows,
     evaluate_eudy_edge_guard,
@@ -231,7 +233,8 @@ def _canonical_accounting_opened_at(inst, side, correlation_id, fallback):
     return roots[0] if len(roots) == 1 and roots[0] is not None else fallback
 
 
-def _entry_execution_evidence(adapter, inst, side, correlation_id, opened_at, contract_size, closed_at=None):
+def _entry_execution_evidence(adapter, inst, side, correlation_id, opened_at, contract_size, closed_at=None,
+                              *, settled_fees=False):
     """Resolve root and scale-in fills once; stored fee estimates are not proof."""
     from dataclasses import asdict, replace
     from execution.close_evidence import resolve_close_evidence
@@ -267,6 +270,9 @@ def _entry_execution_evidence(adapter, inst, side, correlation_id, opened_at, co
             contract_size=contract_size, close_side=side,
             position_side="long" if side == "buy" else "short",
         )
+        if settled_fees:
+            from execution.eudy_bingx_fills import with_settled_fee
+            evidence = with_settled_fee(adapter, inst.symbol, evidence, opening=True)
         details["entry_order_db_ids"].append(order.id)
         details["verification"] = "exact_order_fetch_current_account"
         details["legs"].append(json.loads(json.dumps(asdict(evidence), default=str)))
@@ -3054,6 +3060,73 @@ def _evaluate_tp_progress_exit(
     return False, "tp_progress_exit_hold", meta
 
 
+def _close_eudy_crossed_stop(adapter, symbol, side, entry_price, last, opened_at, contract_size, context):
+    # A still-working market exit owns this lifecycle until BingX confirms its terminal state.
+    from execution.close_accounting import capture_close
+    from execution.eudy_bingx_fills import terminal_partial_response
+    from execution.eudy_stop_evidence import record_market_exit_id
+
+    context["position_missing"] = True  # suppress other exits until the next fresh snapshot
+    correlation = context["correlation_id"]
+    def capture(response, qty, *, partial):
+        return capture_close(
+            adapter, inst=context["inst"], side=side, qty=qty, entry_price=entry_price,
+            reason="trailing_stop", signal_id=context["signal_id"], correlation_id=correlation,
+            leverage=context["leverage"], equity_before=context["equity_before"],
+            opened_at=context.get("accounting_opened_at", opened_at), contract_size=contract_size,
+            order_response=response, is_partial=partial,
+        )[0]
+
+    try:
+        qty = eudy_stops.residual(adapter, symbol, side, entry_price, opened_at)
+        if not qty:
+            return False, 0.0
+        client_id = eudy_stops.client_id("close", symbol, side, correlation or opened_at)
+        close_side = "sell" if side == "buy" else "buy"
+        expected_residual = None
+        for _ in range(10):
+            response = eudy_stops.find_submitted_order(adapter, symbol, client_id)
+            if response is None:
+                if expected_residual is not None and abs(expected_residual - qty) > 1e-10:
+                    return False, 0.0
+                try:
+                    response = adapter.create_order(
+                        symbol, close_side, "market", qty, params={"reduceOnly": True, "clientOrderId": client_id},
+                    )
+                except Exception:
+                    response = eudy_stops.find_submitted_order(adapter, symbol, client_id)
+            if not isinstance(response, dict) or not (response.get("id") or response.get("orderId")):
+                return False, 0.0
+            order_id = str(response.get("id") or response["orderId"])
+            if not record_market_exit_id(symbol, side, opened_at, entry_price, order_id, correlation_id=correlation):
+                return False, 0.0
+            requested = _to_float(response.get("amount") or (response.get("info") or {}).get("origQty")) or qty
+            state = str(response.get("status") or "").lower()
+            partial = terminal_partial_response(response)
+            if partial:
+                filled, normalized = partial
+                expected_residual = requested - float(filled)
+                if expected_residual <= 0:
+                    return False, 0.0
+                capture(normalized, float(filled), partial=True)
+                qty = eudy_stops.residual(adapter, symbol, side, entry_price, opened_at)
+                if not qty:
+                    return False, 0.0
+                client_id = eudy_stops.client_id("residual", client_id, order_id)
+                continue
+            if state not in {"closed", "filled"}:
+                return False, 0.0
+            close_record = capture(response, requested, partial=False)
+            if eudy_stops.residual(adapter, symbol, side, entry_price, opened_at):
+                return False, 0.0
+            context.update(position_missing=False, close_qty=requested, order_response=response, close_record=close_record)
+            return True, _resolve_order_fee_usdt(response, _trade_notional_usdt(requested, last, contract_size))
+        return False, 0.0
+    except Exception as exc:
+        logger.warning("Eudy crossed stop exit pending fresh snapshot for %s (%s)", symbol, type(exc).__name__)
+        return False, 0.0
+
+
 def _check_trailing_stop(
     adapter, symbol: str, side: str, current_qty: float,
     entry_price: float, last_price: float, sl_pct: float,
@@ -3071,6 +3144,10 @@ def _check_trailing_stop(
 
     Returns (closed_by_trailing, close_fee_usdt) if force-closed at market in this cycle.
     """
+    eudy = bool(close_context and close_context.get("eudy_stops"))
+    if eudy and close_context.get("crossed_stop"):
+        return _close_eudy_crossed_stop(adapter, symbol, side, entry_price, last_price, opened_at,
+                                        contract_size, close_context)
     if not settings.TRAILING_STOP_ENABLED:
         return False, 0.0
     if entry_price <= 0 or last_price <= 0 or sl_pct <= 0:
@@ -3203,6 +3280,8 @@ def _check_trailing_stop(
                             )
                         logger.info("Partial close %s qty=%s at R=%.2f", symbol, close_qty, r_multiple)
                     except Exception as exc:
+                        if eudy and close_context is not None:
+                            close_context["partial_attempted"] = True
                         if close_context is not None and _is_no_position_error(exc):
                             close_context["position_missing"] = True
                         if close_context is not None and close_context.get("partial_attempted"):
@@ -3267,8 +3346,16 @@ def _check_trailing_stop(
                 be_offset = _breakeven_stop_offset_pct()
                 be_price = entry_price * (1 + be_offset) if is_long else entry_price * (1 - be_offset)
 
+                if eudy:
+                    crossed = eudy_stops.protect(
+                        adapter, symbol, side, current_qty, entry_price, opened_at, be_price, last_price,
+                        correlation_id=close_context["correlation_id"], min_move=sl_min_move_pct,
+                    )
+                    if crossed:
+                        return _close_eudy_crossed_stop(adapter, symbol, side, entry_price, last_price,
+                                                        opened_at, contract_size, close_context)
                 # Basic sanity: ensure BE stop is on the correct side of the market to avoid immediate triggers.
-                if (is_long and be_price < last_price) or ((not is_long) and be_price > last_price):
+                elif (is_long and be_price < last_price) or ((not is_long) and be_price > last_price):
                     try:
                         exists, current_stop_price, stop_orders = _has_sl_stop_order(adapter, symbol, side)
                         cur = float(current_stop_price or 0.0)
@@ -3327,6 +3414,16 @@ def _check_trailing_stop(
     if bool(microvol_profile.get("active")):
         lock_in = max(0.0, min(1.0, lock_in * float(microvol_profile.get("lockin_mult", 1.25) or 1.25)))
     trail_sl = _trail_sl_from_hwm(entry_price, max_fav, lock_in, is_long)
+
+    if eudy:
+        crossed = eudy_stops.protect(
+            adapter, symbol, side, current_qty, entry_price, opened_at, trail_sl, last_price,
+            correlation_id=close_context["correlation_id"], min_move=sl_min_move_pct,
+        )
+        if crossed:
+            return _close_eudy_crossed_stop(adapter, symbol, side, entry_price, last_price,
+                                            opened_at, contract_size, close_context)
+        return False, 0.0
 
     # If trailing already violated, force-close as fallback (exchange SL should also trigger).
     if (is_long and last_price <= trail_sl) or ((not is_long) and last_price >= trail_sl):
@@ -3425,6 +3522,7 @@ def _log_operation(
     accounting_status = OperationReport.AccountingStatus.LEGACY
     accounting_key = ""
     accounting_details = {}
+    close_evidence = {}
     accounting_pending = False
     accounting_closed_at = None
     close_fee_val = max(0.0, _to_float(fee_usdt))
@@ -3456,8 +3554,15 @@ def _log_operation(
             "exchange_fee_asset": summary.context.get("exchange_fee_asset"),
             "fee_asset_mapping": summary.context.get("fee_asset_mapping"),
         }
+        close_evidence = ((close_record.raw_response or {}).get("close_accounting") or {}).get("evidence", {})
+        if close_evidence.get("protective_order_id"):
+            close_sub_reason = "exchange_stop"
+            accounting_details["protective_order_id"] = close_evidence["protective_order_id"]
+            accounting_details["execution_order_id"] = close_record.exchange_order_id
+            accounting_details["exit_fee_transaction_id"] = close_evidence.get("fee_transaction_id")
+        entry_options = {"settled_fees": True} if close_evidence.get("protective_order_id") else {}
         entry_evidence, entry_details = _entry_execution_evidence(
-            adapter, inst, side, correlation_id, opened_at, contract_size, summary.closed_at,
+            adapter, inst, side, correlation_id, opened_at, contract_size, summary.closed_at, **entry_options,
         )
         accounting_details["entry_evidence"] = entry_details
         accounting_pending = not (
@@ -3639,6 +3744,14 @@ def _log_operation(
 
         if existing_op is not None and accounting_key and accounting_closed_at is None:
             report_payload["closed_at"] = existing_op.closed_at
+        if existing_op is not None and close_evidence.get("protective_order_id"):
+            # A delayed exchange fill settles money. Keep the original market
+            # regime and intratrade excursions from when the position closed.
+            for field in ("monthly_regime", "weekly_regime", "daily_regime", "btc_lead_state",
+                          "recommended_bias", "mfe_r", "mae_r"):
+                report_payload[field] = getattr(existing_op, field)
+            if report_payload["mfe_capture_ratio"] is None:
+                report_payload["mfe_capture_ratio"] = existing_op.mfe_capture_ratio
         was_confirmed = existing_op is not None and existing_op.accounting_status == OperationReport.AccountingStatus.CONFIRMED
 
         if existing_op is None:
@@ -7945,9 +8058,22 @@ def _attempt_entry_open(
                 abs(fill_price - last_price) / last_price * 100 if last_price else 0,
             )
 
-        placed = _place_sl_order(adapter, symbol, side, float(qty), sl_price)
-        if placed is not None:
-            _remember_protective_stop_price(symbol, order.opened_at, fill_price or last_price, sl_price)
+        if is_eudy_bingx({"account_alias": account_alias, "service": account_service}):
+            root = parent_correlation_id or order.correlation_id
+            stop_opened_at, stop_entry, stop_qty = order.opened_at, fill_price or last_price, float(qty)
+            if allow_scale_entry:
+                stop_opened_at = _canonical_accounting_opened_at(inst, side, root, stop_opened_at)
+                live_qty, live_entry, _ = _current_position(adapter, symbol)
+                if live_qty * (1 if side == "buy" else -1) > 0 and live_entry > 0:
+                    stop_qty, stop_entry = abs(live_qty), live_entry
+            eudy_stops.protect(
+                adapter, symbol, side, stop_qty, stop_entry, stop_opened_at,
+                sl_price, fill_price or last_price, entry_order=order, correlation_id=root,
+            )
+        else:
+            placed = _place_sl_order(adapter, symbol, side, float(qty), sl_price)
+            if placed is not None:
+                _remember_protective_stop_price(symbol, order.opened_at, fill_price or last_price, sl_price)
         if not allow_scale_entry:
             _increment_daily_trade_count(
                 inst.symbol,
@@ -8203,12 +8329,22 @@ def _manage_open_position(
         strategy_name=position_strategy_name,
     )
 
+    eudy = is_eudy_bingx({"account_alias": account_alias, "service": account_service})
+    crossed_stop = None
     if entry_price and abs(current_qty) > 0:
-        _reconcile_sl(adapter, symbol, pos_side, current_qty, entry_price, atr, pos_opened_at)
+        if eudy:
+            _, base_stop, _, _ = _compute_tp_sl_prices(pos_side, entry_price, atr)
+            crossed_stop = eudy_stops.protect(
+                adapter, symbol, pos_side, current_qty, entry_price, pos_opened_at,
+                base_stop, last, correlation_id=origin_correlation_id,
+            )
+        else:
+            _reconcile_sl(adapter, symbol, pos_side, current_qty, entry_price, atr, pos_opened_at)
 
     # Trailing stop check (runs before regular TP/SL).
     if last and entry_price:
         trailing_close_context = {
+            "eudy_stops": eudy, "crossed_stop": crossed_stop,
             "inst": inst, "signal_id": origin_signal_id,
             "correlation_id": origin_correlation_id, "leverage": leverage,
             "equity_before": equity_usdt,
@@ -8232,6 +8368,8 @@ def _manage_open_position(
         if trailing_close_context.get("partial_attempted") or trailing_close_context.get("position_missing"):
             return True, allow_scale_entry, scale_parent_correlation, scale_add_index
         if was_trailed:
+            if eudy:
+                current_qty = trailing_close_context["close_qty"] * (1 if pos_side == "buy" else -1)
             pnl_trail = (last - entry_price) / entry_price * (1 if current_qty > 0 else -1)
             pnl_abs_trail = (last - entry_price) * abs(current_qty) * contract_size * (1 if current_qty > 0 else -1)
             trade_side = "buy" if current_qty > 0 else "sell"
@@ -8253,6 +8391,7 @@ def _manage_open_position(
                 contract_size=contract_size,
                 adapter=adapter,
                 close_response=trailing_close_context.get("order_response"),
+                close_record=trailing_close_context.get("close_record"),
             )
             notify_pnl_pct, notify_pnl_abs = _report_pnl_for_notification(report, pnl_trail, pnl_abs_trail)
             _notify_accounted_close(report,

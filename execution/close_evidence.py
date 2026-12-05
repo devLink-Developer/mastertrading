@@ -33,6 +33,8 @@ class CloseEvidence:
     filled_timestamp_ms: int | None = None
     is_full_close: bool = False
     reason: str = "missing_order_evidence"
+    protective_order_id: str | None = None
+    fee_transaction_id: str | None = None
 
 
 def _number(value: Any) -> Decimal | None:

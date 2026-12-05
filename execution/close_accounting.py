@@ -106,6 +106,16 @@ def _resolve(adapter, inst, context, response=None, exact_id=None):
     side = "sell" if context["side"] == "buy" else "buy"
     position_side = "long" if context["side"] == "buy" else "short"
     options = dict(account_asset=context["exchange_fee_asset"], contract_size=context["contract_size"])
+    if (exact_id and context.get("is_partial") and context.get("runtime", {}).get("account_alias") == "eudy"
+            and context.get("runtime", {}).get("service") == "bingx"):
+        from execution.eudy_bingx_fills import terminal_partial_response
+        try:
+            fetched = adapter.client.fetch_order(exact_id, adapter._map_symbol(inst.symbol))
+            leg = terminal_partial_response(fetched)
+            if leg and leg[0] == _decimal(context["requested_qty"]) and str(fetched.get("id")) == exact_id:
+                response = leg[1]
+        except Exception:
+            pass
     if exact_id or response:
         evidence = resolve_close_evidence(adapter, inst.symbol, context["requested_qty"],
                     order_response=response, order_id=exact_id, close_side=side, position_side=position_side, **options)
@@ -116,6 +126,41 @@ def _resolve(adapter, inst, context, response=None, exact_id=None):
     return resolve_exchange_close_evidence(adapter, inst.symbol, context["requested_qty"],
                 close_side=side, position_side=position_side, opened_at=context["opened_at"],
                 closed_at=context["closed_at"], **options)
+
+
+def _resolve_position_close(adapter, inst, context, response=None, exact_id=None, protective_id=None):
+    from execution.eudy_stop_evidence import confirmed_stop_ids, is_eudy_bingx, market_exit_ids
+    from execution.eudy_bingx_fills import verified_stop_fill, with_settled_fee
+
+    if (context.get("exchange_closed") and is_eudy_bingx(context.get("runtime", {}))
+            and context.get("opened_at") and (protective_id or not (response or exact_id))):
+        ids = (protective_id,) if protective_id else confirmed_stop_ids(
+            inst.symbol, context["side"], context["opened_at"], context["entry_price"],
+            correlation_id=context.get("correlation_id"))
+        # The currently acknowledged stop normally closes the position. Include
+        # earlier acknowledgements for a replacement racing with a trigger.
+        candidates = {}
+        for ident in ids:
+            fill = verified_stop_fill(adapter, inst.symbol, context, ident, position_bound=True)
+            if fill and (not exact_id or fill.order_id == exact_id):
+                candidates[fill.order_id] = fill
+        if not protective_id:
+            recorded_market = market_exit_ids(inst.symbol, context["side"], context["opened_at"],
+                                             context.get("correlation_id"))
+            partial_ids = set(Order.objects.filter(instrument=inst, exchange_order_id__in=recorded_market,
+                raw_response__close_accounting__position_key=_position_key(inst, context),
+                raw_response__close_accounting__is_partial=True).values_list("exchange_order_id", flat=True))
+            for ident in recorded_market:
+                if ident in partial_ids:
+                    continue
+                fill = _resolve(adapter, inst, context, exact_id=ident)
+                if fill.is_full_close and _leg_timestamp(context, fill.filled_timestamp_ms):
+                    candidates[fill.order_id] = fill
+        if len(candidates) == 1:
+            return with_settled_fee(adapter, inst.symbol, next(iter(candidates.values())), opening=False)
+        if len(candidates) > 1 or protective_id:
+            return CloseEvidence(reason="ambiguous_or_unverified_protective_fill")
+    return _resolve(adapter, inst, context, response, exact_id)
 
 
 def _context_valid(context):
@@ -254,7 +299,7 @@ def capture_close(adapter, *, inst, side, qty, entry_price, reason, signal_id, c
                "equity_before": str(equity_before) if equity_before is not None else None,
                "opened_at": opened.isoformat() if opened else None, "closed_at": timezone.now().isoformat(),
                "contract_size": str(size), "exchange_closed": bool(exchange_closed), "is_partial": bool(is_partial)}
-    evidence = _resolve(adapter, inst, context, order_response)
+    evidence = _resolve_position_close(adapter, inst, context, order_response)
     if not context["opened_at"] and not context["correlation_id"]:
         context["intent_token"] = f"order:{evidence.order_id}" if evidence.order_id else uuid.uuid4().hex
     order = _save_evidence(inst, context, evidence, order_response)
@@ -364,7 +409,8 @@ def refresh_close(adapter, order):
         # The strict historical resolver may recover a missing acknowledgement
         # ID from the original window; retries never shift that window forward.
         response = (order.raw_response or {}).get("exchange_response")
-    evidence = _resolve(adapter, order.instrument, context, response, order.exchange_order_id or None)
+    evidence = _resolve_position_close(adapter, order.instrument, context, response, order.exchange_order_id or None,
+                                       metadata.get("evidence", {}).get("protective_order_id"))
     refreshed = _save_evidence(order.instrument, context, evidence, response)
     return refreshed, summarize_position(refreshed)
 
