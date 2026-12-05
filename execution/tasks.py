@@ -6803,6 +6803,8 @@ def _attempt_entry_open(
     account_service: str,
     positions_snapshot: list[dict] | None = None,
     decision_trace: dict[str, Any] | None = None,
+    research_only: bool = False,
+    cycle_start_count: int | None = None,
 ) -> tuple[int, float]:
     def _deny(reason: str) -> tuple[int, float]:
         if decision_trace is not None:
@@ -6811,6 +6813,9 @@ def _attempt_entry_open(
 
     if decision_trace is not None:
         decision_trace["block_reason"] = "entry_not_placed_unclassified"
+
+    if research_only and (not eudy_ai_shadow.enabled(account_alias, account_service) or decision_trace is None or cycle_start_count is None):
+        return _deny("shadow_scope")
 
     daily_global_cap = 0
 
@@ -6881,7 +6886,7 @@ def _attempt_entry_open(
             int(getattr(settings, "MAX_DAILY_TRADES_GLOBAL_HARD_CAP", 0) or 0),
         )
         if bool(getattr(settings, "DAILY_TRADE_SYMBOL_THROTTLE_ENABLED", True)):
-            global_count = _get_daily_trade_count()
+            global_count = cycle_start_count if research_only else _get_daily_trade_count()
             if daily_global_cap > 0 and global_count >= daily_global_cap:
                 logger.info(
                     "Global daily trade hard cap reached: %d/%d - blocking entry on %s",
@@ -6901,7 +6906,7 @@ def _attempt_entry_open(
                 )
                 return _deny("symbol_daily_trade_cap")
         else:
-            daily_count = _get_daily_trade_count()
+            daily_count = cycle_start_count if research_only else _get_daily_trade_count()
             if daily_count >= daily_limit:
                 logger.info(
                     "Daily trade limit reached: %d/%d (adx=%.1f) - blocking entry on %s",
@@ -7607,7 +7612,7 @@ def _attempt_entry_open(
     if effective_risk_pct <= 0:
         return _deny("zero_effective_risk")
 
-    lev_ok, lev_set_reason = _ensure_entry_leverage(adapter, symbol, entry_leverage)
+    lev_ok, lev_set_reason = (True, "cached") if research_only else _ensure_entry_leverage(adapter, symbol, entry_leverage)
     if not lev_ok:
         if entry_leverage > float(leverage or 0):
             logger.warning(
@@ -7782,16 +7787,17 @@ def _attempt_entry_open(
         absolute_cap_allows=absolute_cap_allows,
     )
     if not exploration_risk_ok:
-        _record_min_qty_risk_guard_event(
-            inst,
-            qty=qty,
-            risk_qty=risk_qty,
-            min_qty=min_qty,
-            actual_risk_amount=actual_stop_risk_amount,
-            target_risk_amount=target_risk_amount,
-            risk_multiplier=actual_risk_mult,
-            stop_distance_pct=stop_dist,
-        )
+        if not research_only:
+            _record_min_qty_risk_guard_event(
+                inst,
+                qty=qty,
+                risk_qty=risk_qty,
+                min_qty=min_qty,
+                actual_risk_amount=actual_stop_risk_amount,
+                target_risk_amount=target_risk_amount,
+                risk_multiplier=actual_risk_mult,
+                stop_distance_pct=stop_dist,
+            )
         logger.info(
             "Eudy exploration risk integrity blocked %s %s: qty=%.10f risk_qty=%.10f "
             "min_qty=%.10f risk_actual=%.5f risk_target=%.5f %s",
@@ -7820,16 +7826,17 @@ def _attempt_entry_open(
                     actual_risk_mult,
                 )
             else:
-                _record_min_qty_risk_guard_event(
-                    inst,
-                    qty=qty,
-                    risk_qty=risk_qty,
-                    min_qty=min_qty,
-                    actual_risk_amount=actual_stop_risk_amount,
-                    target_risk_amount=target_risk_amount,
-                    risk_multiplier=actual_risk_mult,
-                    stop_distance_pct=stop_dist,
-                )
+                if not research_only:
+                    _record_min_qty_risk_guard_event(
+                        inst,
+                        qty=qty,
+                        risk_qty=risk_qty,
+                        min_qty=min_qty,
+                        actual_risk_amount=actual_stop_risk_amount,
+                        target_risk_amount=target_risk_amount,
+                        risk_multiplier=actual_risk_mult,
+                        stop_distance_pct=stop_dist,
+                    )
                 logger.info(
                     "Dynamic min-qty allowlist blocked %s: state=%s qty=%.10f risk_qty=%.10f "
                     "min_qty=%.10f risk_actual=%.5f risk_target=%.5f risk_mult=%.2f",
@@ -7879,16 +7886,17 @@ def _attempt_entry_open(
                 actual_risk_mult,
             )
         else:
-            _record_min_qty_risk_guard_event(
-                inst,
-                qty=qty,
-                risk_qty=risk_qty,
-                min_qty=min_qty,
-                actual_risk_amount=actual_stop_risk_amount,
-                target_risk_amount=target_risk_amount,
-                risk_multiplier=actual_risk_mult,
-                stop_distance_pct=stop_dist,
-            )
+            if not research_only:
+                _record_min_qty_risk_guard_event(
+                    inst,
+                    qty=qty,
+                    risk_qty=risk_qty,
+                    min_qty=min_qty,
+                    actual_risk_amount=actual_stop_risk_amount,
+                    target_risk_amount=target_risk_amount,
+                    risk_multiplier=actual_risk_mult,
+                    stop_distance_pct=stop_dist,
+                )
             logger.info(
                 "Min-qty risk guard blocked %s: qty=%.10f risk_qty=%.10f min_qty=%.10f "
                 "risk_actual=%.5f risk_target=%.5f risk_mult=%.2f stop_pct=%.4f%%",
@@ -7967,6 +7975,18 @@ def _attempt_entry_open(
         )
         return _deny(f"strong_trend_safety_{strong_trend_safety_reason}")
 
+    if decision_trace is not None and eudy_ai_shadow.enabled(account_alias, account_service):
+        try:
+            decision_trace["shadow_candidate"] = eudy_ai_shadow.candidate(
+                inst, sig, side, sig_score, last_price, sl_price, tp_price, notional_order, atr,
+                spread_bps_selected, market_info, current_session, btc_lead_state,
+            )
+        except Exception as exc:
+            logger.warning("Eudy shadow candidate unavailable (%s)", type(exc).__name__)
+
+    if research_only:
+        return 0, 0.0  # Independent eligibility only: no reservation, order or stop.
+
     daily_slot_reservation = None
     if not allow_scale_entry:
         slot_allowed, daily_slot_reservation, slot_reason = _reserve_daily_trade_slot(
@@ -8001,16 +8021,6 @@ def _attempt_entry_open(
         if daily_slot_reservation is not None:
             _release_daily_trade_slot(daily_slot_reservation)
         raise
-
-    # Only candidates reaching the actual order submission boundary pass every local guard.
-    if decision_trace is not None and eudy_ai_shadow.enabled(account_alias, account_service):
-        try:
-            decision_trace["shadow_candidate"] = eudy_ai_shadow.candidate(
-                inst, sig, side, sig_score, last_price, sl_price, tp_price, notional_order, atr,
-                spread_bps_selected, market_info, current_session, btc_lead_state,
-            )
-        except Exception as exc:
-            logger.warning("Eudy shadow candidate unavailable (%s)", type(exc).__name__)
 
     entry_order_filled = False
     try:
@@ -9479,6 +9489,13 @@ def execute_orders():
         positions_snapshot = []
     cycle_pending_corr_entries: list[dict[str, Any]] = []
     shadow_candidates = []
+    shadow_rechecks = []
+    cycle_start_count = None
+    if risk_ns == eudy_ai_shadow.NAMESPACE and eudy_ai_shadow.enabled(account_alias, account_service):
+        try:
+            cycle_start_count = _get_daily_trade_count()
+        except Exception as exc:
+            logger.warning("Eudy shadow daily count unavailable (%s)", type(exc).__name__)
 
     # ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ 1. Sync positions for admin visibility ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬ÃƒÂ¢Ã¢â‚¬ÂÃ¢â€šÂ¬
     _sync_positions(adapter, positions=positions_snapshot, balance_assets=balance_assets)
@@ -9702,7 +9719,7 @@ def execute_orders():
             cycle_pending_corr_entries,
         )
         entry_decision_trace: dict[str, Any] = {}
-        placed_delta, cycle_notional_delta = _attempt_entry_open(
+        entry_inputs = dict(
             adapter=adapter,
             inst=inst,
             sig=sig,
@@ -9758,10 +9775,15 @@ def execute_orders():
             positions_snapshot=corr_positions_snapshot,
             decision_trace=entry_decision_trace,
         )
+        placed_delta, cycle_notional_delta = _attempt_entry_open(**entry_inputs)
         candidate = entry_decision_trace.get("shadow_candidate")
         if candidate is not None and entry_decision_trace.get("shadow_acknowledged"):
             candidate["placed"] = True
+            candidate["eligibility"] = "exchange_acknowledged"
             shadow_candidates.append(candidate)
+        elif (shadow_candidates and cycle_start_count is not None
+              and eudy_ai_shadow.needs_independent_check(entry_decision_trace.get("block_reason"))):
+            shadow_rechecks.append(entry_inputs)
         if placed_delta <= 0:
             _record_eudy_entry_block(
                 inst=inst,
@@ -9785,6 +9807,19 @@ def execute_orders():
             )
 
     _release_task_lock(lock_client, lock_key, lock_token)
+    # Recheck only same-cycle contention, after completing every live order.
+    for inputs in shadow_rechecks:
+        replay_trace = {}
+        try:
+            _attempt_entry_open(**dict(inputs, research_only=True, cycle_start_count=cycle_start_count,
+                                       positions_snapshot=positions_snapshot, cycle_notional_added=0.0,
+                                       decision_trace=replay_trace))
+            rival = replay_trace.get("shadow_candidate")
+            if rival is not None:
+                rival.update(placed=False, eligibility="independently_eligible")
+                shadow_candidates.append(rival)
+        except Exception as exc:
+            logger.warning("Eudy shadow eligibility unavailable (%s)", type(exc).__name__)
     if shadow_candidates and risk_ns == eudy_ai_shadow.NAMESPACE:
         eudy_ai_shadow.save_cycle(shadow_candidates, session_now, total_notional, equity_usdt)
     return f"orders_placed={placed}"

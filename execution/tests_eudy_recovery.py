@@ -628,7 +628,7 @@ class EudyRecoveryIntegrationTests(TestCase):
         self.assertEqual(result, (0, 0.0))
         self.assertEqual(trace["block_reason"], "account_or_risk_gate")
 
-    def _attempt_min_qty_entry(self, *, account_alias: str, min_qty: float, account_service="trading"):
+    def _attempt_min_qty_entry(self, *, account_alias: str, min_qty: float, account_service="trading", research=False):
         sig = Signal.objects.create(
             instrument=self.inst,
             strategy="alloc_long",
@@ -759,6 +759,8 @@ class EudyRecoveryIntegrationTests(TestCase):
                 account_owner_id=None,
                 account_alias=account_alias,
                 account_service=account_service,
+                research_only=research,
+                cycle_start_count=0 if research else None,
                 positions_snapshot=[],
                 decision_trace=trace,
             )
@@ -784,6 +786,14 @@ class EudyRecoveryIntegrationTests(TestCase):
         self.assertNotIn("shadow_candidate", baseline[0])
         self.assertIs(observed[0]["shadow_acknowledged"], True)
         self.assertEqual(observed[0]["shadow_candidate"]["notional"], 2.0)
+        count = Order.objects.count()
+        with self.settings(EUDY_AI_SHADOW_ENABLED=True), patch("execution.tasks.eudy_stops.protect") as stop:
+            result, trace, orders = self._attempt_min_qty_entry(account_alias="eudy", min_qty=0.2,
+                                                                 account_service="bingx", research=True)
+            self.assertEqual((result, orders), ((0, 0.0), []))
+            self.assertEqual(trace["shadow_candidate"]["notional"], 2.0)
+            self.assertEqual(Order.objects.count(), count)
+            stop.assert_not_called()
 
     @override_settings(
         EUDY_EXPLORATION_MIN_QTY_ABSOLUTE_CAP_OVERRIDE_ENABLED=True,

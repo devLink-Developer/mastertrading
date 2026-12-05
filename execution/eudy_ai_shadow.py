@@ -23,6 +23,12 @@ def enabled(account_alias, service):
     return settings.EUDY_AI_SHADOW_ENABLED and account_alias == "eudy" and service == "bingx"
 
 
+def needs_independent_check(reason):
+    return reason in {"daily_trade_cap", "global_daily_trade_cap", "atomic_daily_trade_cap:cap_reached",
+                      "effective_leverage_cap_below_min_qty", "margin_unavailable", "margin_cap_below_min_qty",
+                      "insufficient_margin"} or str(reason).startswith("cross_symbol_correlation:")
+
+
 def candidate(inst, sig, side, score, price, sl, tp, notional, atr, spread, market, session, btc_state):
     fee = (market or {}).get("taker")
     return {
