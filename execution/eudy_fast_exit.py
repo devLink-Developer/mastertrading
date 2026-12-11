@@ -42,7 +42,10 @@ def instrument_lock(instrument_id):
 
 
 def enroll(order, response, contract_size):
-    if not order.exchange_order_id or order.reduce_only or order.parent_correlation_id:
+    # Initial fills reference their own root (older fills leave the parent empty).
+    # A scale-in has its own correlation ID and points to a different root.
+    is_scale_in = bool(order.parent_correlation_id) and order.parent_correlation_id != order.correlation_id
+    if not order.exchange_order_id or order.reduce_only or is_scale_in:
         return
     price = response.get("average") or response.get("price") or order.price
     EudyFastExit.objects.get_or_create(entry=order, defaults={

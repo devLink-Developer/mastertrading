@@ -59,12 +59,55 @@ class NetTargetTests(SimpleTestCase):
 
 
 @override_settings(ORDER_FEE_FALLBACK_TAKER_PCT=.0005)
+class EntryEnrollmentTests(TestCase):
+    def setUp(self):
+        self.now = timezone.now()
+        self.instrument = Instrument.objects.create(symbol="ADAUSDT")
+        self.root = "123-ADAUSDT"
+
+    def entry(self, correlation, parent, **changes):
+        fields = dict(instrument=self.instrument, status=Order.OrderStatus.FILLED,
+                      side="sell", type="market", qty=17, price=Decimal("0.1242"),
+                      fee_usdt=Decimal("0.0010557"), opened_at=self.now-timedelta(seconds=1),
+                      closed_at=self.now, exchange_order_id="ack",
+                      correlation_id=correlation, parent_correlation_id=parent)
+        fields.update(changes)
+        return Order.objects.create(**fields)
+
+    def test_initial_short_with_its_own_parent_arms_both_exits_once(self):
+        entry = self.entry(self.root, self.root)
+        ack = {"average": "0.1241"}
+        exits.enroll(entry, ack, 1)
+        # A repeated acknowledgement must preserve the first fill time and price.
+        entry.closed_at += timedelta(seconds=30)
+        exits.enroll(entry, {"average": "0.1242"}, 1)
+        watch = exits.active().get(entry=entry)
+        self.assertEqual(watch.started_at, self.now)
+        self.assertEqual(watch.entry_price, Decimal("0.1241"))
+        when = self.now + timedelta(seconds=3)
+        quote = {"timestamp": int(when.timestamp()*1000),
+                 "bids": [[0.1237, 17]], "asks": [[0.1238, 17]]}
+        self.assertEqual(exits.exit_reason(watch, quote, when), "fast_take_profit")
+        self.assertEqual(exits.exit_reason(watch, None, self.now+timedelta(seconds=599)), "")
+        self.assertEqual(exits.exit_reason(watch, None, self.now+timedelta(seconds=600)), "fast_timeout")
+
+    def test_add_close_and_unacknowledged_entry_are_excluded(self):
+        root = self.entry(self.root, "")
+        add = self.entry(self.root + ":add1", self.root)
+        close = self.entry("close", self.root, reduce_only=True)
+        missing_ack = self.entry("pending", "pending", exchange_order_id="")
+        for order in (root, add, close, missing_ack):
+            exits.enroll(order, {"average": "0.1241"}, 1)
+        self.assertEqual(list(exits.active().values_list("entry_id", flat=True)), [root.pk])
+
+
+@override_settings(ORDER_FEE_FALLBACK_TAKER_PCT=.0005)
 class FastExitIntegrationTests(TestCase):
     def setUp(self):
         self.now = timezone.now()
         self.inst = Instrument.objects.create(symbol="LINKUSDT")
         self.order = Order.objects.create(instrument=self.inst, side="buy", type="market", qty=1, price=100,
-            notional_usdt=100, status="filled", correlation_id="12-LINK", fee_usdt=Decimal(".05"), opened_at=self.now,
+            notional_usdt=100, status="filled", correlation_id="12-LINK", parent_correlation_id="12-LINK", fee_usdt=Decimal(".05"), opened_at=self.now,
             closed_at=self.now, exchange_order_id="entry")
         exits.enroll(self.order, {"average":100}, 1)
         exits.enroll(self.order, {"average":100}, 1)
