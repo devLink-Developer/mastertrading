@@ -161,10 +161,18 @@ def check_exit(watch_id, book):
                 reconcile_external_close(watch, adapter)
             return
         if ((qty > 0) != (entry.side == "buy") or price <= 0
-                or (opened and abs((opened-entry.opened_at).total_seconds()) > 120)
-                or not math.isclose(price, float(watch.entry_price), rel_tol=1e-7)):
+                or (opened and abs((opened-entry.opened_at).total_seconds()) > 120)):
             logger.warning("Fast exit deferred: position identity mismatch for %s", symbol)
             return
+        if not math.isclose(price, float(watch.entry_price), rel_tol=1e-7):
+            # The first acknowledgement may precede the exchange's final average.
+            actual = adapter.client.fetch_order(entry.exchange_order_id, adapter._map_symbol(symbol))
+            if (str(actual.get("id")) != entry.exchange_order_id or str(actual.get("side")) != entry.side
+                    or not math.isclose(float(actual.get("average") or 0), price, rel_tol=1e-7)):
+                logger.warning("Fast exit deferred: unverified average fill for %s", symbol)
+                return
+            watch.entry_price = price
+            watch.save(update_fields=["entry_price"])
         if not watch.reason:
             # Network checks can age the WS observation. Use a fresh executable snapshot.
             if reason == "fast_take_profit":

@@ -3104,6 +3104,14 @@ def _close_eudy_crossed_stop(adapter, symbol, side, entry_price, last, opened_at
             requested = _to_float(response.get("amount") or (response.get("info") or {}).get("origQty")) or qty
             state = str(response.get("status") or "").lower()
             partial = terminal_partial_response(response)
+            if (context.get("exit_reason") and state in {"rejected", "expired", "canceled", "cancelled"}
+                    and response.get("filled") is not None and _to_float(response["filled"]) == 0):
+                # A definitively unfilled order can be replaced; ambiguous acknowledgements keep their ID.
+                qty = eudy_stops.residual(adapter, symbol, side, entry_price, opened_at)
+                if not qty:
+                    return False, 0.0
+                client_id = eudy_stops.client_id("replace", client_id, order_id)
+                continue
             if partial:
                 filled, normalized = partial
                 expected_residual = requested - float(filled)

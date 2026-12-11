@@ -16,8 +16,6 @@ logger = logging.getLogger(__name__)
 
 def load_watches():
     close_old_connections()
-    if not exits.enabled("eudy", "bingx"):
-        raise CommandError("Monitor requires the Eudy live BingX namespace")
     return list(exits.active())
 
 
@@ -45,7 +43,8 @@ def process(watch_id, book):
 
 
 async def supervise():
-    await sync_to_async(load_watches)()
+    if not await sync_to_async(exits.enabled)("eudy", "bingx"):
+        raise CommandError("Monitor requires the Eudy live BingX namespace")
     client = ccxtpro.bingx({"options": {"defaultType": "swap"}})
     listeners, quotes, watches, retry_at, submissions = {}, {}, [], {}, {}
     refresh_at = 0

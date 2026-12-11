@@ -119,3 +119,20 @@ class FastExitIntegrationTests(TestCase):
         self.close.assert_not_called()
         self.assertTrue(self.report.call_args.kwargs["exchange_closed"])
         self.assertFalse(exits.active().exists())
+
+    def test_successful_profit_uses_own_accounted_path_once(self):
+        def complete(*args):
+            self.assertEqual(args[-1]["exit_reason"],"fast_take_profit")
+            args[-1].update(close_qty=1,order_response={"average":100.3},close_record=Mock())
+            return True,.05
+        self.close.side_effect=complete
+        exits.check_exit(self.watch.pk,book(100.3,self.now))
+        exits.check_exit(self.watch.pk,book(100.3,self.now))
+        self.close.assert_called_once()
+        self.assertEqual(self.report.call_args.args[5],"fast_take_profit")
+
+    def test_same_instrument_busy_cannot_submit(self):
+        with patch.object(exits,"instrument_lock",return_value=nullcontext(False)):
+            exits.check_exit(self.watch.pk,book(101,self.now))
+        self.close.assert_not_called()
+        self.assertFalse(exits.pending(self.inst.pk))
