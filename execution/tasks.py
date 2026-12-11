@@ -3072,7 +3072,7 @@ def _close_eudy_crossed_stop(adapter, symbol, side, entry_price, last, opened_at
     def capture(response, qty, *, partial):
         return capture_close(
             adapter, inst=context["inst"], side=side, qty=qty, entry_price=entry_price,
-            reason="trailing_stop", signal_id=context["signal_id"], correlation_id=correlation,
+            reason=context.get("exit_reason", "trailing_stop"), signal_id=context["signal_id"], correlation_id=correlation,
             leverage=context["leverage"], equity_before=context["equity_before"],
             opened_at=context.get("accounting_opened_at", opened_at), contract_size=contract_size,
             order_response=response, is_partial=partial,
@@ -8051,10 +8051,14 @@ def _attempt_entry_open(
         order.fee_usdt = _resolve_order_fee_usdt(resp, entry_fee_notional)
         order.closed_at = dj_tz.now()
         order.status_reason = ""
-        order.save(update_fields=[
-            "status", "exchange_order_id", "raw_response",
-            "fee_usdt", "closed_at", "status_reason",
-        ])
+        from execution import eudy_fast_exit
+        with transaction.atomic():
+            order.save(update_fields=[
+                "status", "exchange_order_id", "raw_response",
+                "fee_usdt", "closed_at", "status_reason",
+            ])
+            if eudy_fast_exit.enabled(account_alias, account_service):
+                eudy_fast_exit.enroll(order, resp, contract_size)
         _track_consecutive_errors(symbol, success=True)
 
         fill_price = _to_float(resp.get("average") or resp.get("price") or last_price)
@@ -8225,7 +8229,17 @@ def _attempt_entry_open(
         return _deny(f"exchange_order_error:{str(exc)[:180]}")
 
 
-def _manage_open_position(
+def _manage_open_position(**kwargs):
+    from execution import eudy_fast_exit
+    if not kwargs["current_qty"] or not eudy_fast_exit.enabled(kwargs["account_alias"], kwargs["account_service"]):
+        return _manage_open_position_locked(**kwargs)
+    with eudy_fast_exit.instrument_lock(kwargs["inst"].pk) as acquired:
+        if not acquired or eudy_fast_exit.pending(kwargs["inst"].pk):
+            return True, False, "", 0
+        return _manage_open_position_locked(**kwargs)
+
+
+def _manage_open_position_locked(
     *,
     adapter,
     inst: Instrument,
@@ -8288,7 +8302,8 @@ def _manage_open_position(
         if live_opened_at:
             pos_opened_at = live_opened_at
     except Exception:
-        pass
+        if getattr(settings, "EUDY_FAST_EXIT_ENABLED", False) and account_alias == "eudy" and account_service == "bingx":
+            return True, allow_scale_entry, scale_parent_correlation, scale_add_index
 
     last = float(ticker_used.get("last")) if ticker_used else last_price
     pos_side = "buy" if current_qty > 0 else "sell"
@@ -9486,6 +9501,10 @@ def execute_orders():
     try:
         positions_snapshot = adapter.fetch_positions()
     except Exception:
+        if getattr(settings, "EUDY_FAST_EXIT_ENABLED", False) and risk_ns == "bingx:live:live:eudy":
+            _release_task_lock(lock_client, lock_key, lock_token)
+            logger.warning("Eudy position snapshot unavailable; retrying next cycle")
+            return "positions-unavailable"
         positions_snapshot = []
     cycle_pending_corr_entries: list[dict[str, Any]] = []
     shadow_candidates = []
@@ -9775,7 +9794,14 @@ def execute_orders():
             positions_snapshot=corr_positions_snapshot,
             decision_trace=entry_decision_trace,
         )
-        placed_delta, cycle_notional_delta = _attempt_entry_open(**entry_inputs)
+        from execution import eudy_fast_exit
+        if eudy_fast_exit.enabled(account_alias, account_service):
+            with eudy_fast_exit.instrument_lock(inst.pk) as acquired:
+                if not acquired or eudy_fast_exit.pending(inst.pk):
+                    continue
+                placed_delta, cycle_notional_delta = _attempt_entry_open(**entry_inputs)
+        else:
+            placed_delta, cycle_notional_delta = _attempt_entry_open(**entry_inputs)
         candidate = entry_decision_trace.get("shadow_candidate")
         if candidate is not None and entry_decision_trace.get("shadow_acknowledged"):
             candidate["placed"] = True

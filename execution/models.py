@@ -53,6 +53,16 @@ class Order(TimeStampedModel):
         return f"{self.instrument.symbol} {self.side} {self.qty}"
 
 
+class EudyFastExit(models.Model):
+    """A durable exit mandate for one bot entry, enrolled at execution."""
+    entry = models.OneToOneField(Order, on_delete=models.PROTECT)
+    entry_price = models.DecimalField(max_digits=28, decimal_places=10)
+    contract_size = models.DecimalField(max_digits=28, decimal_places=10)
+    started_at = models.DateTimeField()
+    finished_at = models.DateTimeField(null=True, db_index=True)
+    reason = models.CharField(max_length=32, blank=True, default="")
+
+
 class TradeFill(models.Model):
     order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="fills")
     ts = models.DateTimeField()

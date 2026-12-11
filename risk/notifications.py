@@ -233,6 +233,8 @@ def notify_trade_closed(
     accounting_pending = accounting_pending or pnl_pct is None or pnl_abs is None
     reason_labels = {
         "tp": "Take Profit",
+        "fast_take_profit": "Objetivo de ganancia neta",
+        "fast_timeout": "Plazo máximo de 10 minutos",
         "sl": "Stop Loss",
         "signal_flip": "Signal Flip",
         "trailing_stop": "Trailing Stop",

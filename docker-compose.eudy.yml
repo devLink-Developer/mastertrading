@@ -1,4 +1,5 @@
 x-eudy-shadow-research-env: &eudy-shadow-research-env
+  EUDY_FAST_EXIT_ENABLED: "true"
   EUDY_AI_SHADOW_ENABLED: "true"
   MULTI_STRATEGY_UNIVERSE: '["BTCUSDT","ETHUSDT","SOLUSDT","XRPUSDT","ADAUSDT","DOGEUSDT","LINKUSDT","ENAUSDT","HYPEUSDT","XMRUSDT"]'
   PER_INSTRUMENT_DIRECTION: '{"HYPEUSDT":"disabled","XMRUSDT":"disabled"}'
@@ -182,7 +183,7 @@ services:
 
   market-data:
     build: .
-    command: python manage.py marketdata_loop
+    command: python manage.py eudy_fast_exit_monitor
     restart: unless-stopped
     volumes:
       - .:/app
