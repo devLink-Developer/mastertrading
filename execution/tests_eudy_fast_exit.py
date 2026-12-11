@@ -26,11 +26,38 @@ class NetTargetTests(SimpleTestCase):
                                      started_at=self.now-timedelta(seconds=3))
 
     def test_seconds_and_executable_side_in_both_directions(self):
-        self.assertEqual(exits.exit_reason(self.watch, book(100.10, self.now), self.now), "")
-        self.assertEqual(exits.exit_reason(self.watch, book(100.21, self.now), self.now), "fast_take_profit")
+        for bid, expected in [(100.10, ""), (100.11, "fast_take_profit")]:
+            self.assertEqual(exits.exit_reason(self.watch, book(bid, self.now), self.now), expected)
         self.watch.entry.side = "sell"
-        self.assertEqual(exits.exit_reason(self.watch, book(99.785, self.now), self.now), "fast_take_profit")
-        self.assertEqual(exits.exit_reason(self.watch, book(99.795, self.now), self.now), "")
+        for ask, expected in [(99.91, ""), (99.90, "fast_take_profit")]:
+            quote = book(99.8, self.now)
+            quote["asks"] = [[ask, 1]]
+            self.assertEqual(exits.exit_reason(self.watch, quote, self.now), expected)
+
+    def test_exact_break_even_across_two_levels(self):
+        self.watch.entry.fee_usdt = Decimal("0.04995")
+        quote = book(100.2, self.now)
+        quote["bids"] = [[100.2, .5], [100, .5]]
+        self.assertEqual(exits.exit_reason(self.watch, quote, self.now), "")
+        quote["bids"][1][0] = 100.0001
+        self.assertEqual(exits.exit_reason(self.watch, quote, self.now), "fast_take_profit")
+
+    def test_missing_entry_fee_estimates_both_legs_and_scales_contracts(self):
+        self.watch.entry.fee_usdt = 0
+        self.watch.contract_size = Decimal("0.1")
+        for bid, expected in [(100.09, ""), (100.11, "fast_take_profit")]:
+            self.assertEqual(exits.exit_reason(self.watch, book(bid, self.now), self.now), expected)
+        self.watch.entry.fee_usdt = Decimal("0.02")
+        self.assertEqual(exits.exit_reason(self.watch, book(100.11, self.now), self.now), "")
+
+    def test_xrp_short_with_recorded_entry_fee(self):
+        self.watch.entry.side, self.watch.entry.qty = "sell", 3
+        self.watch.entry_price = Decimal("0.7614")
+        self.watch.entry.fee_usdt = Decimal("0.0011424")
+        quote = book(.7599, self.now)
+        for ask, expected in [(.7607, ""), (.7606, "fast_take_profit"), (.7601, "fast_take_profit")]:
+            quote["asks"] = [[ask, 3]]
+            self.assertEqual(exits.exit_reason(self.watch, quote, self.now), expected)
 
     def test_depth_staleness_and_deadline_without_quotes(self):
         depth = book(101, self.now)
@@ -116,7 +143,7 @@ class FastExitIntegrationTests(TestCase):
         self.enterContext(patch.object(exits, "instrument_lock", return_value=nullcontext(True)))
         self.adapter = self.enterContext(patch.object(exits, "adapter_for_thread")).return_value
         self.adapter.fetch_positions.return_value = [{"symbol":"LINKUSDT","side":"long","contracts":1,"entryPrice":100}]
-        self.adapter.client.fetch_order_book.side_effect = lambda *args:book(100.3,timezone.now())
+        self.adapter.client.fetch_order_book.side_effect = lambda *args:book(100.11,timezone.now())
         self.close = self.enterContext(patch.object(tasks, "_close_eudy_crossed_stop"))
         self.close.return_value = (False,0)
         self.report = self.enterContext(patch.object(tasks,"_log_operation"))
@@ -166,11 +193,11 @@ class FastExitIntegrationTests(TestCase):
     def test_successful_profit_uses_own_accounted_path_once(self):
         def complete(*args):
             self.assertEqual(args[-1]["exit_reason"],"fast_take_profit")
-            args[-1].update(close_qty=1,order_response={"average":100.3},close_record=Mock())
+            args[-1].update(close_qty=1,order_response={"average":100.11},close_record=Mock())
             return True,.05
         self.close.side_effect=complete
-        exits.check_exit(self.watch.pk,book(100.3,self.now))
-        exits.check_exit(self.watch.pk,book(100.3,self.now))
+        exits.check_exit(self.watch.pk,book(100.11,self.now))
+        exits.check_exit(self.watch.pk,book(100.11,self.now))
         self.close.assert_called_once()
         self.assertEqual(self.report.call_args.args[5],"fast_take_profit")
 

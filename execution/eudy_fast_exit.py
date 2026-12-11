@@ -1,6 +1,7 @@
 """Eudy's live, position-scoped profit and time exits."""
 from contextlib import contextmanager
 from datetime import timedelta
+from decimal import Decimal
 import logging
 import math
 from threading import local
@@ -14,7 +15,6 @@ from execution.models import EudyFastExit, OperationReport, Order
 
 logger = logging.getLogger(__name__)
 NAMESPACE = "bingx:live:live:eudy"
-TARGET = .001
 HOLD = timedelta(minutes=10)
 QUOTE_AGE_MS = 2000
 _local = local()
@@ -62,22 +62,23 @@ def pending(instrument_id):
     return active().filter(entry__instrument_id=instrument_id).exclude(reason="").exists()
 
 
-def book_price(book, side, qty, now_ms):
-    """Volume-weighted executable side, ignoring stale/crossed or shallow books."""
+def book_value(book, side, qty, now_ms):
+    """Sum executable price times contracts across fresh depth for the full quantity."""
     if not book or not book.get("timestamp") or not 0 <= now_ms-book["timestamp"] <= QUOTE_AGE_MS:
         return None
     bids, asks = book.get("bids"), book.get("asks")
-    if not bids or not asks or not 0 < bids[0][0] <= asks[0][0] or not math.isfinite(qty) or qty <= 0:
+    if not bids or not asks or not 0 < bids[0][0] <= asks[0][0] or not qty.is_finite() or qty <= 0:
         return None
-    remaining, total = qty, 0.
-    for price, amount, *_ in (bids if side == "buy" else asks):
-        if not (math.isfinite(price) and math.isfinite(amount) and price > 0 and amount >= 0):
+    remaining, total = qty, Decimal(0)
+    for raw_price, raw_amount, *_ in (bids if side == "buy" else asks):
+        price, amount = Decimal(str(raw_price)), Decimal(str(raw_amount))
+        if not (price.is_finite() and amount.is_finite() and price > 0 and amount >= 0):
             return None
         used = min(amount, remaining)
         total += price * used
         remaining -= used
-        if remaining <= qty * 1e-12:
-            return total / qty
+        if remaining == 0:
+            return total
     return None
 
 
@@ -85,16 +86,18 @@ def exit_reason(watch, book, now):
     if now >= watch.started_at + HOLD:
         return "fast_timeout"
     entry = watch.entry
-    qty, price = float(entry.qty), float(watch.entry_price)
-    executable = book_price(book, entry.side, qty, now.timestamp()*1000)
-    if executable is None or price <= 0:
+    qty, price = Decimal(str(entry.qty)), Decimal(str(watch.entry_price))
+    size = Decimal(str(watch.contract_size))
+    executable = book_value(book, entry.side, qty, now.timestamp()*1000)
+    if executable is None or price <= 0 or size <= 0:
         return ""
-    ratio = executable / price
-    taker = max(.0005, float(settings.ORDER_FEE_FALLBACK_TAKER_PCT))
-    paid = float(entry.fee_usdt) / (price * qty * float(watch.contract_size))
-    opening = paid if paid > 0 else taker
-    net = (ratio-1) * (1 if entry.side == "buy" else -1) - opening - ratio*taker
-    return "fast_take_profit" if net >= TARGET else ""
+    entry_value, exit_value = price * qty * size, executable * size
+    taker = max(Decimal("0.0005"), Decimal(str(settings.ORDER_FEE_FALLBACK_TAKER_PCT)))
+    paid = Decimal(str(entry.fee_usdt))
+    opening_fee = paid if paid > 0 else entry_value * taker
+    gross = exit_value - entry_value if entry.side == "buy" else entry_value - exit_value
+    net_usdt = gross - opening_fee - exit_value * taker
+    return "fast_take_profit" if net_usdt > 0 else ""
 
 
 def finish(watch):

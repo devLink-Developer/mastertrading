@@ -48,7 +48,7 @@ async def supervise():
     client = ccxtpro.bingx({"options": {"defaultType": "swap"}})
     listeners, quotes, watches, retry_at, submissions = {}, {}, [], {}, {}
     refresh_at = 0
-    logger.info("Eudy fast exit ready: target=0.10%% net, max_age=600s")
+    logger.info("Eudy fast exit ready: positive estimated PnL after fees, max_age=%ss", int(exits.HOLD.total_seconds()))
     try:
         while True:
             clock = time.monotonic()
