@@ -1,5 +1,5 @@
 from unittest import TestCase
-from .engine import features, Market, Trial, size
+from micro_scalping.engine import features, Market, Trial, size
 
 
 class TestReplay(TestCase):
