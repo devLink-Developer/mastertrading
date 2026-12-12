@@ -22,7 +22,7 @@ class PendingCloseNotificationTest(SimpleTestCase):
         send.assert_called_once()
         message = send.call_args.args[0]
         self.assertIn("Cierre pendiente de conciliación", message)
-        for expected in ("ADAUSDT", "LONG", "0.1800", "Qty:</b> 12", "1h 30m", "Main DEMO", "mod_trend_long"):
+        for expected in ("ADAUSDT", "LONG", "0.1800", "Qty:</b> 12", "1h 30m", "Main DEMO", "Tendencia"):
             self.assertIn(expected, message)
         for forbidden in ("WIN", "LOSS", "PnL", "Exit:", "Equity:", "+0.00", "None"):
             self.assertNotIn(forbidden, message)

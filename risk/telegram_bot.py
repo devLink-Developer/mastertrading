@@ -19,6 +19,8 @@ django.setup()
 from decimal import Decimal
 
 from django.conf import settings
+from .alert_text import direction as signal_direction, label as strategy_label
+from .micro_summary import micro_summary
 from django.utils import timezone as dj_tz
 
 from adapters import get_default_adapter
@@ -72,8 +74,8 @@ MAIN_MENU_KEYBOARD = InlineKeyboardMarkup(
             InlineKeyboardButton(f"{E_BAL} Balance", callback_data="balance"),
         ],
         [
-            InlineKeyboardButton(f"{E_SIG} Senales Hoy", callback_data="signals"),
-            InlineKeyboardButton(f"{E_OPS} Operaciones Hoy", callback_data="operations"),
+            InlineKeyboardButton(f"{E_SIG} Señales de hoy", callback_data="signals"),
+            InlineKeyboardButton(f"{E_OPS} Últimos 10 cierres de hoy", callback_data="operations"),
         ],
         [
             InlineKeyboardButton(f"{E_STATUS} Estado Bot", callback_data="status"),
@@ -281,11 +283,17 @@ def _authorized(update: Update) -> bool:
     return chat_id == allowed
 
 
+async def cmd_micro(update: Update, context):
+    if not _authorized(update) or settings.MODE != "demo":
+        return
+    await update.message.reply_text(micro_summary(detail=True), parse_mode="HTML")
+
+
 async def cmd_start(update: Update, context):
     if not _authorized(update):
         return
     await update.message.reply_text(
-        f"{E_BOT} <b>MasterTrading Bot</b>\n\nElige una opcion:",
+        f"{E_BOT} <b>MasterTrading Bot</b>\n\nElegí una opción o consultá /micro",
         parse_mode="HTML",
         reply_markup=MAIN_MENU_KEYBOARD,
     )
@@ -298,7 +306,7 @@ async def cmd_hola(update: Update, context):
     text = (update.message.text or "").strip().lower()
     if text in ("hola", "hi", "hello", "menu"):
         await update.message.reply_text(
-            f"{E_BOT} <b>MasterTrading Bot</b>\n\nElige una opcion:",
+            f"{E_BOT} <b>MasterTrading Bot</b>\n\nElegí una opción o consultá /micro",
             parse_mode="HTML",
             reply_markup=MAIN_MENU_KEYBOARD,
         )
@@ -428,7 +436,7 @@ async def button_handler(update: Update, context):
         return
     elif data == "back":
         await query.edit_message_text(
-            f"{E_BOT} <b>MasterTrading Bot</b>\n\nElige una opcion:",
+            f"{E_BOT} <b>MasterTrading Bot</b>\n\nElegí una opción o consultá /micro",
             parse_mode="HTML",
             reply_markup=MAIN_MENU_KEYBOARD,
         )
@@ -465,7 +473,7 @@ async def _get_positions_text() -> str:
         )
         total_pnl += p.unrealized_pnl
     total_icon = E_GREEN if total_pnl >= 0 else E_RED
-    lines.append(f"\n{total_icon} <b>PnL Total:</b> {float(total_pnl):+.4f} USDT")
+    lines.append(f"\n{total_icon} <b>PnL mostrado:</b> {float(total_pnl):+.4f} USDT")
     return "\n".join(lines)
 
 
@@ -530,33 +538,32 @@ async def _get_balance_text() -> str:
 async def _get_signals_text() -> str:
     from signals.models import Signal
 
-    today = dj_tz.now().date()
-    signals = await asyncio.to_thread(
-        lambda: list(
-            Signal.objects.filter(ts__date=today)
-            .select_related("instrument")
-            .order_by("-ts")[:10]
-        )
-    )
-    if not signals:
-        return f"{E_SIG} <b>Senales Hoy</b>\n\n{E_CHECK} No se emitieron senales hoy."
+    from core.models import Instrument
+    today = dj_tz.now().replace(hour=0,minute=0,second=0,microsecond=0)
 
-    lines = [f"{E_SIG} <b>Senales Hoy</b>\n"]
-    for s in signals:
-        direction = "LONG" if "long" in s.strategy else "SHORT"
-        dir_icon = E_UP if direction == "LONG" else E_DOWN
-        payload = s.payload_json or {}
-        reason = payload.get("reason", {})
-        htf = reason.get("htf_trend", "?")
-        lines.append(
-            f"{dir_icon} <b>{s.instrument.symbol}</b> {direction} score={s.score:.2f} HTF={htf}\n"
-            f"{s.ts.strftime('%H:%M')}"
-        )
+    def newest():
+        rows = []
+        for pk, symbol in Instrument.objects.values_list("pk","symbol"):
+            query = Signal.objects.filter(instrument_id=pk,ts__gte=today).order_by("-ts")
+            rows.extend((t,symbol,name,score) for t,name,score in
+                        query.values_list("ts","strategy","score")[:10])
+        return sorted(rows,reverse=True)[:10]
+
+    signals = await asyncio.to_thread(newest)
+    lines = [f"{E_SIG} <b>Señales de hoy · UTC</b>"]
+    if not signals:
+        lines.append("Sin señales.")
+    for ts,symbol,name,score in signals:
+        direction = signal_direction(name)
+        icon = {"LONG":E_UP,"SHORT":E_DOWN}.get(direction,E_NEUTRAL)
+        lines.append(f"{icon} {ts:%H:%M} <b>{symbol}</b> · {direction} · {strategy_label(name)} · {score:.2f}")
     return "\n".join(lines)
 
 
 async def _get_operations_text() -> str:
     from execution.models import OperationReport
+    from risk.notifications import _runtime_context
+    _, asset = await asyncio.to_thread(_runtime_context)
 
     today = dj_tz.now().date()
     ops = await asyncio.to_thread(
@@ -567,9 +574,9 @@ async def _get_operations_text() -> str:
         )
     )
     if not ops:
-        return f"{E_OPS} <b>Operaciones Hoy</b>\n\n{E_CHECK} No hay operaciones cerradas hoy."
+        return f"{E_OPS} <b>Últimos 10 cierres de hoy</b>\n\n{E_CHECK} No hay operaciones cerradas hoy."
 
-    lines = [f"{E_OPS} <b>Operaciones Hoy</b>\n"]
+    lines = [f"{E_OPS} <b>Últimos 10 cierres de hoy</b>\n"]
     total_pnl = 0.0
     wins = losses = pending = accounted = 0
     for o in ops:
@@ -597,7 +604,7 @@ async def _get_operations_text() -> str:
             mark = f"{E_NEUTRAL} BE"
         lines.append(
             f"[{mark}] <b>{o.instrument.symbol}</b> {side_icon} {side_str} -> {o.reason}\n"
-            f"PnL: {float(o.pnl_pct):+.2%} ({pnl:+.4f} USDT)\n"
+            f"PnL: {float(o.pnl_pct):+.2%} ({pnl:+.4f} {asset})\n"
             f"Entry: {float(o.entry_price):.4f} -> Exit: {float(o.exit_price):.4f}"
         )
     total_ops = wins + losses
@@ -607,7 +614,7 @@ async def _get_operations_text() -> str:
     lines.append(
         f"\n\U0001F4CC <b>Resumen:</b> {wins}W / {losses}L (WR={wr_label}) | pendientes={pending}\n"
         + ("PnL pendiente de conciliacion" if pending and not accounted
-           else f"{total_icon} <b>PnL Total:</b> {total_pnl:+.4f} USDT (ejecucion antes de funding)")
+           else f"{total_icon} <b>PnL mostrado:</b> {total_pnl:+.4f} {asset} (ejecucion antes de funding)")
     )
     return "\n".join(lines)
 
@@ -679,7 +686,7 @@ async def _get_status_text() -> str:
         f"{E_BAL} <b>Equity:</b> {equity_str}\n"
         f"\U0001F4C9 <b>DD Hoy:</b> {dd_info} (limite: -{settings.DAILY_DD_LIMIT:.0%})\n"
         f"{E_POS} <b>Posiciones:</b> {open_count}\n"
-        f"{E_SIG} <b>Senales Hoy:</b> {signals_today}\n"
+        f"{E_SIG} <b>Señales de hoy:</b> {signals_today}\n"
         f"{E_KS} <b>Circuit Breaker:</b> {cb_status}\n"
         f"\U0001F4AA <b>Leverage Max:</b> {settings.MAX_EFF_LEVERAGE}x\n"
         f"\U0001F9EE <b>Risk/Trade:</b> {settings.RISK_PER_TRADE_PCT:.1%}\n"
@@ -725,6 +732,7 @@ def run_bot():
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("menu", cmd_start))
+    app.add_handler(CommandHandler("micro", cmd_micro))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, cmd_hola))
     app.add_handler(CallbackQueryHandler(button_handler))

@@ -15,5 +15,17 @@ services:
       options:
         max-size: "3m"
         max-file: "2"
+  summary:
+    build: ./micro_scalping
+    entrypoint: ["python","-Bu","-m","micro_scalping.publish"]
+    network_mode: none
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 192m
+    volumes:
+      - observations:/data:ro
+      - ./tmp/micro:/out
 volumes:
   observations:

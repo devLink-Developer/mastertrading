@@ -4,6 +4,9 @@ Telegram notification service for critical trading events.
 from __future__ import annotations
 
 import logging
+import re
+from html import escape, unescape
+from .alert_text import account, strategy_block as _strategy_block
 
 import httpx
 from django.conf import settings
@@ -23,84 +26,31 @@ E_GREEN = "\U0001F7E2"
 E_RED = "\U0001F534"
 
 
-_MODULE_TITLES: dict[str, tuple[str, str]] = {
-    "allocator": ("Allocator", "Gestor Dinamico de Estrategias"),
-    "trend": ("Trend", "Seguidor de Tendencia"),
-    "meanrev": ("Mean Reversion", "Reversion a la Media"),
-    "carry": ("Carry", "Captura de Funding"),
-    "smc": ("SMC", "Smart Money Concepts"),
-}
-
-
 def _runtime_context() -> tuple[str, str]:
     try:
         ctx = get_runtime_exchange_context()
-        label = str(ctx.get("label") or "").strip()
-        service = str(ctx.get("service") or "unknown").upper()
-        env = "DEMO" if bool(ctx.get("sandbox")) else "LIVE"
-        asset = str(ctx.get("primary_asset") or "USDT")
-        return label or f"{service} {env}", asset
+        return account(ctx), str(ctx.get("primary_asset") or "USDT")
     except Exception:
-        return "", "USDT"
+        return account(), "USDT"
 
 
-def _strategy_module(strategy_name: str) -> str:
-    name = str(strategy_name or "").strip().lower()
-    if name.startswith("alloc_"):
-        return "allocator"
-    if name.startswith("smc_"):
-        return "smc"
-    if name.startswith("mod_"):
-        parts = name.split("_")
-        if len(parts) >= 3:
-            return parts[1]
-    return ""
+def _plain(text):
+    return unescape(re.sub(r"</?(?:b|i|code|pre|u|s)>", "", text))
 
 
-def _module_title(module: str) -> tuple[str, str]:
-    key = str(module or "").strip().lower()
-    return _MODULE_TITLES.get(key, (key.upper() if key else "N/A", "Estrategia no clasificada"))
-
-
-def _normalize_active_modules(active_modules: list[str] | None) -> list[str]:
-    if not active_modules:
-        return []
-    out: list[str] = []
-    seen: set[str] = set()
-    for module in active_modules:
-        key = str(module or "").strip().lower()
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        out.append(key)
-    return out
-
-
-def _strategy_block(strategy_name: str, active_modules: list[str] | None = None) -> str:
-    strategy_txt = str(strategy_name or "").strip()
-    module = _strategy_module(strategy_txt)
-    tech_type, commercial_name = _module_title(module)
-
-    lines = []
-    if strategy_txt:
-        lines.append(f"<b>Estrategia (tecnica):</b> {strategy_txt}")
-    lines.append(f"<b>Tipo estrategia:</b> {tech_type}")
-    lines.append(f"<b>Nombre comercial:</b> {commercial_name}")
-
-    normalized_modules = _normalize_active_modules(active_modules)
-    if normalized_modules:
-        labels = []
-        for mod in normalized_modules:
-            mod_tech, mod_name = _module_title(mod)
-            labels.append(f"{mod_tech} ({mod_name})")
-        lines.append(f"<b>Modulos activos:</b> {', '.join(labels)}")
-    return "\n".join(lines)
+def _price(value):
+    whole, frac = f"{value:.10f}".split(".")
+    return whole+"."+frac.rstrip("0").ljust(4,"0")
 
 
 def send_telegram(message: str, parse_mode: str | None = "HTML") -> bool:
     """Send a Telegram message. Returns True if successful."""
     if not settings.TELEGRAM_ENABLED:
         return False
+    if len(message.encode("utf-16-le")) > 8100:
+        message = _plain(message) if parse_mode else message
+        message = message.encode("utf-16-le")[:8000].decode("utf-16-le","ignore")+"…"
+        parse_mode = None
     token = settings.TELEGRAM_BOT_TOKEN
     chat_id = settings.TELEGRAM_CHAT_ID
     if not token or not chat_id:
@@ -129,7 +79,7 @@ def send_telegram(message: str, parse_mode: str | None = "HTML") -> bool:
             )
             fallback_resp = httpx.post(
                 url,
-                json={"chat_id": chat_id, "text": message},
+                json={"chat_id": chat_id, "text": _plain(message)},
                 timeout=10,
             )
             if fallback_resp.status_code == 200:
@@ -144,18 +94,15 @@ def send_telegram(message: str, parse_mode: str | None = "HTML") -> bool:
         logger.warning("Telegram API error %s: %s", resp.status_code, resp.text[:200])
         return False
     except Exception as exc:
-        logger.warning("Telegram send failed: %s", exc)
+        logger.warning("Telegram send failed: %s", type(exc).__name__)
         return False
 
 
 def notify_kill_switch(reason: str, details: str = ""):
     """Alert: kill-switch activated."""
-    env_label, _asset = _runtime_context()
-    msg = f"{E_STOP} <b>KILL-SWITCH ACTIVATED</b>\n<b>Reason:</b> {reason}"
+    msg = f"{E_STOP} <b>{account()} · Operativa detenida</b>\n{escape(str(reason))}"
     if details:
-        msg += f"\n<b>Details:</b> {details}"
-    if env_label:
-        msg += f"\n<b>Env:</b> {env_label}"
+        msg += f"\n{escape(str(details))}"
     send_telegram(msg)
 
 
@@ -177,36 +124,36 @@ def notify_trade_opened(
 ):
     """Alert: new trade opened."""
     env_label, asset = _runtime_context()
+    asset = escape(asset)
+    header = env_label
     direction = "LONG" if side == "buy" else "SHORT"
     side_icon = E_UP if side == "buy" else E_DOWN
     msg = (
-        f"{E_ROCKET} <b>{direction} Opened</b> {side_icon}\n"
-        f"<b>Symbol:</b> {symbol}\n"
-        f"<b>Qty:</b> {qty} @ {price:.4f}\n"
-        f"<b>Notional:</b> {notional:.2f} {asset}"
+        f"{side_icon} <b>{header} · Apertura {direction}</b>\n"
+        f"<b>Activo:</b> {escape(symbol)}\n"
+        f"<b>Qty:</b> {qty} @ {_price(price)}\n"
+        f"<b>Nominal:</b> {notional:.2f} {asset}"
     )
     if leverage:
         msg += f" ({leverage:.0f}x)"
     if equity:
         msg += f"\n<b>Equity:</b> {equity:.2f} {asset}"
     if risk_pct:
-        msg += f" | <b>Risk:</b> {risk_pct:.1%}"
+        msg += f" | <b>Riesgo:</b> {risk_pct:.2%}"
     if sl is not None:
         sl_dist = abs(sl - price) / price if price else 0
-        msg += f"\n<b>SL:</b> {sl:.4f} ({sl_dist:.2%})"
+        msg += f"\n<b>SL:</b> {_price(sl)} ({sl_dist:.2%})"
     if tp is not None:
         tp_dist = abs(tp - price) / price if price else 0
-        msg += f"\n<b>TP:</b> {tp:.4f} ({tp_dist:.2%})"
+        msg += f"\n<b>TP:</b> {_price(tp)} ({tp_dist:.2%})"
     if score:
-        msg += f"\n<b>Score:</b> {score:.2f}"
+        msg += f"\n<b>Puntaje:</b> {score:.2f}"
     strategy_txt = _strategy_block(strategy_name, active_modules)
     if strategy_txt:
         msg += f"\n{strategy_txt}"
     entry_reason_txt = str(entry_reason or "").strip()
     if entry_reason_txt:
-        msg += f"\n<b>Razon de posicion:</b> {entry_reason_txt}"
-    if env_label:
-        msg += f"\n<b>Env:</b> {env_label}"
+        msg += f"\n<b>Motivo</b> {escape(entry_reason_txt[:450])}"
     send_telegram(msg)
 
 
@@ -229,28 +176,32 @@ def notify_trade_closed(
 ):
     """Alert: trade closed (TP/SL/signal_flip)."""
     env_label, asset = _runtime_context()
+    asset = escape(asset)
+    header = env_label
     direction = "LONG" if side == "buy" else "SHORT" if side == "sell" else ""
     accounting_pending = accounting_pending or pnl_pct is None or pnl_abs is None
     reason_labels = {
-        "tp": "Take Profit",
-        "sl": "Stop Loss",
-        "signal_flip": "Signal Flip",
-        "trailing_stop": "Trailing Stop",
-        "exchange_close": "Exchange Close (SL/TP)",
+        "tp": "Objetivo alcanzado",
+        "fast_timeout": "Fin del plazo rápido",
+        "fast_take_profit": "Objetivo de ganancia neta",
+        "sl": "Stop loss",
+        "signal_flip": "Cambio de señal",
+        "trailing_stop": "Stop dinámico",
+        "exchange_close": "Cierre en el exchange",
     }
-    reason_display = reason_labels.get(reason, reason)
+    reason_display = escape(reason_labels.get(reason, reason))
 
     if accounting_pending:
-        msg = f"\u23f3 <b>{direction} Cierre pendiente de conciliación</b> - {reason_display}\n"
+        msg = f"\u23f3 <b>{header} · {direction} Cierre pendiente de conciliación</b> - {reason_display}\n"
     else:
-        result = "WIN" if pnl_pct >= 0 else "LOSS"
-        result_icon = E_TROPHY if pnl_pct >= 0 else E_RED
-        msg = f"{result_icon} <b>{direction} Closed</b> [{result}] - {reason_display}\n"
-    msg += f"<b>Symbol:</b> {symbol}\n"
+        result = "WIN" if pnl_pct > 0 else "LOSS" if pnl_pct < 0 else "BE"
+        result_icon = E_GREEN if pnl_pct > 0 else E_RED if pnl_pct < 0 else "⚪"
+        msg = f"{result_icon} <b>{header} · Cierre {direction}</b> [{result}] - {reason_display}\n"
+    msg += f"<b>Activo:</b> {escape(symbol)}\n"
     if accounting_pending and entry_price:
-        msg += f"<b>Entry:</b> {entry_price:.4f}\n"
+        msg += f"<b>Entry:</b> {_price(entry_price)}\n"
     elif entry_price and exit_price:
-        msg += f"<b>Entry:</b> {entry_price:.4f} -> <b>Exit:</b> {exit_price:.4f}\n"
+        msg += f"<b>Entry:</b> {_price(entry_price)} -> <b>Exit:</b> {_price(exit_price)}\n"
     if qty:
         msg += f"<b>Qty:</b> {qty}"
         if leverage:
@@ -267,41 +218,35 @@ def notify_trade_closed(
             equity_pct = pnl_abs / equity_before
             msg += f" | {equity_pct:+.2%} equity"
     if duration_min > 0:
-        if duration_min >= 60:
+        if duration_min < 1:
+            msg += f"\n<b>Duración:</b> {round(duration_min*60)} s"
+        elif duration_min >= 60:
             hours = int(duration_min // 60)
             mins = int(duration_min % 60)
-            msg += f"\n<b>Duration:</b> {hours}h {mins}m"
+            msg += f"\n<b>Duración:</b> {hours}h {mins}m"
         else:
-            msg += f"\n<b>Duration:</b> {int(duration_min)}m"
+            msg += f"\n<b>Duración:</b> {int(duration_min)}m"
     if equity_before and not accounting_pending and not accounting_execution_only:
         new_equity = equity_before + pnl_abs
         msg += f"\n<b>Equity:</b> {equity_before:.2f} {asset} -> {new_equity:.2f} {asset}"
     strategy_txt = _strategy_block(strategy_name, active_modules)
     if strategy_txt:
         msg += f"\n{strategy_txt}"
-    if env_label:
-        msg += f"\n<b>Env:</b> {env_label}"
     send_telegram(msg)
 
 
 def notify_risk_event(kind: str, severity: str, details: str = ""):
     """Alert: risk event detected."""
-    env_label, _asset = _runtime_context()
     severity_icon = E_RED if severity.lower() == "critical" else E_WARN
-    msg = f"{severity_icon} <b>RISK EVENT</b>\n<b>Type:</b> {kind}\n<b>Severity:</b> {severity}"
+    msg = f"{severity_icon} <b>{account()} · Riesgo · {escape(severity)}</b>\n{escape(kind)}"
     if details:
-        msg += f"\n{details}"
-    if env_label:
-        msg += f"\n<b>Env:</b> {env_label}"
+        msg += f"\n{escape(str(details))}"
     send_telegram(msg)
 
 
 def notify_error(context: str, error: str = ""):
     """Alert: system error."""
-    env_label, _asset = _runtime_context()
-    msg = f"{E_ERROR} <b>ERROR</b>\n<b>Context:</b> {context}"
+    msg = f"{E_ERROR} <b>{account()} · ERROR</b>\n{escape(str(context))}"
     if error:
-        msg += f"\n<b>Error:</b> {error[:500]}"
-    if env_label:
-        msg += f"\n<b>Env:</b> {env_label}"
+        msg += f"\n<b>Error:</b> {escape(str(error[:500]))}"
     send_telegram(msg)

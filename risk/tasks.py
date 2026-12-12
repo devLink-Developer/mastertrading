@@ -9,15 +9,18 @@ import redis
 from celery import shared_task
 from django.conf import settings
 from django.core.management import call_command
-from django.db.models import Sum
+from django.db.models import Count, Sum
 from django.utils import timezone as dj_tz
 
 from core.exchange_runtime import get_runtime_exchange_context
 from execution.models import BalanceSnapshot, OperationReport, Order, Position
 from risk.management.commands.min_qty_risk_report import build_min_qty_risk_rows
+from core.models import Instrument
 from signals.models import Signal
 
 from .notifications import send_telegram
+from .alert_text import account, activity
+from .micro_summary import micro_summary
 from .report_controls import resolve_report_config
 
 
@@ -108,16 +111,13 @@ def _build_performance_report(window_minutes: int) -> str:
     env = "DEMO" if bool(runtime.get("sandbox")) else "LIVE"
     asset = str(runtime.get("primary_asset") or "USDT")
 
-    signals_qs = Signal.objects.filter(ts__gte=since)
-    alloc_long = int(signals_qs.filter(strategy="alloc_long").count())
-    alloc_short = int(signals_qs.filter(strategy="alloc_short").count())
-    alloc_flat = int(signals_qs.filter(strategy="alloc_flat").count())
-
-    mod_trend = _module_count(signals_qs, "mod_trend_")
-    mod_meanrev = _module_count(signals_qs, "mod_meanrev_")
-    mod_carry = _module_count(signals_qs, "mod_carry_")
-    mod_grid = _module_count(signals_qs, "mod_grid_")
-    smc = _module_count(signals_qs, "smc_")
+    instruments = list(Instrument.objects.values_list("pk", flat=True))
+    counts = dict(Signal.objects.filter(instrument_id__in=instruments, ts__gte=since)
+                  .order_by().values("strategy").annotate(total=Count("*"))
+                  .values_list("strategy", "total"))
+    alloc_long = counts.get("alloc_long", 0)
+    alloc_short = counts.get("alloc_short", 0)
+    alloc_flat = counts.get("alloc_flat", 0)
 
     orders_filled = int(
         Order.objects.filter(opened_at__gte=since, status=Order.OrderStatus.FILLED).count()
@@ -151,26 +151,24 @@ def _build_performance_report(window_minutes: int) -> str:
     unrealized_icon = "\U0001F7E2" if unrealized >= 0 else "\U0001F534"
 
     lines = [
-        f"\U0001F4CA <b>Reporte {window_minutes}m</b>",
-        f"<b>Env:</b> {service} {env}",
-        f"<b>Ventana:</b> {window_minutes}m",
+        f"📊 <b>{account()} · últimos {window_minutes} min</b>",
+        f"{service} · {now:%d/%m %H:%M} UTC",
+        f"Patrimonio {equity:.2f} {asset} · Libre {free:.2f} · Exposición {lev:.2f}x",
         "",
-        "<b>Senales</b>",
-        (
-            f"mod trend={mod_trend} | meanrev={mod_meanrev} | carry={mod_carry} | grid={mod_grid} | smc={smc}\n"
-            f"alloc long={alloc_long} short={alloc_short} flat={alloc_flat}"
-        ),
+        f"<b>Cierres {ops_count}</b> · {wins} ganados · {losses} perdidos · {be} neutros",
+        f"Pendientes {pending_count} · Acierto {win_rate_label if wins+losses else '—'}",
+        (f"{pnl_icon} Neto {pnl_abs:+.4f} {asset} antes de funding" if accounted_count
+         else "Sin cierres conciliados"),
+        f"{unrealized_icon} Abiertas {open_positions} · Flotante {unrealized:+.4f} {asset}",
+        f"Órdenes {orders_filled} ejecutadas · {orders_rejected} rechazadas",
         "",
-        "<b>Ejecucion</b>",
-        f"orders filled={orders_filled} rejected={orders_rejected}",
-        f"ops cerradas={ops_count} ({wins}W/{losses}L/{be}BE) WR={win_rate_label} | pendientes={pending_count}",
-        ("pnl cerrada=pendiente de conciliacion" if pending_count and not accounted_count
-         else f"{pnl_icon} pnl cerrada={pnl_abs:+.4f} {asset} (ejecucion antes de funding)"),
-        f"{unrealized_icon} pnl abierta={unrealized:+.4f} {asset} | open_pos={open_positions}",
-        "",
-        f"<b>Cuenta:</b> equity={equity:.2f} {asset} | free={free:.2f} {asset} | lev={lev:.2f}x",
-        f"<b>Hora:</b> {now.strftime('%Y-%m-%d %H:%M:%S')} UTC",
+        "<b>Señales</b>",
+        activity(counts),
+        f"Selector · {alloc_long} LONG · {alloc_short} SHORT · {alloc_flat} sin entrada",
     ]
+    micro = micro_summary()
+    if micro:
+        lines.extend(["", micro])
     return "\n".join(lines)
 
 
