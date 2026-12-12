@@ -19,7 +19,7 @@ from core.models import Instrument
 from signals.models import Signal
 
 from .notifications import send_telegram
-from .alert_text import account, activity
+from .alert_text import account, activity, badge, dot
 from .micro_summary import micro_summary
 from .report_controls import resolve_report_config
 
@@ -147,24 +147,24 @@ def _build_performance_report(window_minutes: int) -> str:
     free = _to_float(getattr(snap, "free_usdt", 0.0))
     lev = _to_float(getattr(snap, "eff_leverage", 0.0))
 
-    pnl_icon = "\U0001F7E2" if pnl_abs >= 0 else "\U0001F534"
-    unrealized_icon = "\U0001F7E2" if unrealized >= 0 else "\U0001F534"
-
     lines = [
-        f"📊 <b>{account()} · últimos {window_minutes} min</b>",
-        f"{service} · {now:%d/%m %H:%M} UTC",
-        f"Patrimonio {equity:.2f} {asset} · Libre {free:.2f} · Exposición {lev:.2f}x",
+        f"{badge(account())} · Últimos {window_minutes} min",
+        f"<i>{service} · {now:%d/%m %H:%M} UTC</i>",
         "",
-        f"<b>Cierres {ops_count}</b> · {wins} ganados · {losses} perdidos · {be} neutros",
-        f"Pendientes {pending_count} · Acierto {win_rate_label if wins+losses else '—'}",
-        (f"{pnl_icon} Neto {pnl_abs:+.4f} {asset} antes de funding" if accounted_count
+        f"💰 <b>Patrimonio  {equity:.2f} {asset}</b>",
+        f"Libre {free:.2f} · Exposición {lev:.2f}×",
+        "",
+        f"📊 <b>Resultados · {ops_count} cierres</b>",
+        f"🟢 {wins}  ·  🔴 {losses}  ·  ⚪ {be}  ·  🟡 {pending_count} pendientes",
+        f"Acierto {win_rate_label if wins+losses else '—'}",
+        (f"{dot(pnl_abs)} Neto <b>{pnl_abs:+.4f} {asset}</b> antes de funding" if accounted_count
          else "Sin cierres conciliados"),
-        f"{unrealized_icon} Abiertas {open_positions} · Flotante {unrealized:+.4f} {asset}",
-        f"Órdenes {orders_filled} ejecutadas · {orders_rejected} rechazadas",
+        f"{dot(unrealized)} Flotante {unrealized:+.4f} {asset} · {open_positions} abiertas",
         "",
-        "<b>Señales</b>",
+        "🧭 <b>Actividad</b>",
+        f"Órdenes {orders_filled} ejecutadas · {orders_rejected} rechazadas",
+        f"↗ {alloc_long} LONG  ·  ↘ {alloc_short} SHORT  ·  {alloc_flat} sin entrada",
         activity(counts),
-        f"Selector · {alloc_long} LONG · {alloc_short} SHORT · {alloc_flat} sin entrada",
     ]
     micro = micro_summary()
     if micro:

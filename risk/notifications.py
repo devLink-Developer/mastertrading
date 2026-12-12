@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 import re
 from html import escape, unescape
-from .alert_text import account, strategy_block as _strategy_block
+from .alert_text import account, badge, dot, strategy_block as _strategy_block
 
 import httpx
 from django.conf import settings
@@ -125,36 +125,33 @@ def notify_trade_opened(
     """Alert: new trade opened."""
     env_label, asset = _runtime_context()
     asset = escape(asset)
-    header = env_label
-    direction = "LONG" if side == "buy" else "SHORT"
-    side_icon = E_UP if side == "buy" else E_DOWN
-    msg = (
-        f"{side_icon} <b>{header} · Apertura {direction}</b>\n"
-        f"<b>Activo:</b> {escape(symbol)}\n"
-        f"<b>Qty:</b> {qty} @ {_price(price)}\n"
-        f"<b>Nominal:</b> {notional:.2f} {asset}"
-    )
+    direction = "↗ LONG" if side == "buy" else "↘ SHORT"
+    lines = [
+        f"{badge(env_label)} · Apertura",
+        f"<b>{escape(symbol)}  {direction}</b>",
+        "",
+        f"📍 Entrada  <code>{_price(price)}</code>",
+    ]
+    for icon, name, level in (("🎯", "Objetivo", tp), ("🛡", "Stop", sl)):
+        if level is not None:
+            distance = f"  ·  {abs(level-price)/price:.2%}" if price else ""
+            lines.append(f"{icon} {name}  <code>{_price(level)}</code>{distance}")
+    size = f"Cantidad {qty}"
     if leverage:
-        msg += f" ({leverage:.0f}x)"
+        size += f"  ·  {leverage:.0f}×"
+    lines.extend(["", size])
+    if notional:
+        lines.append(f"Nominal <b>{notional:.2f} {asset}</b>")
     if equity:
-        msg += f"\n<b>Equity:</b> {equity:.2f} {asset}"
+        lines.append(f"Patrimonio {equity:.2f} {asset}")
     if risk_pct:
-        msg += f" | <b>Riesgo:</b> {risk_pct:.2%}"
-    if sl is not None:
-        sl_dist = abs(sl - price) / price if price else 0
-        msg += f"\n<b>SL:</b> {_price(sl)} ({sl_dist:.2%})"
-    if tp is not None:
-        tp_dist = abs(tp - price) / price if price else 0
-        msg += f"\n<b>TP:</b> {_price(tp)} ({tp_dist:.2%})"
+        lines.append(f"Riesgo <b>{risk_pct:.2%}</b>")
+    lines.extend(["", "🧭 " + _strategy_block(strategy_name, active_modules)])
     if score:
-        msg += f"\n<b>Puntaje:</b> {score:.2f}"
-    strategy_txt = _strategy_block(strategy_name, active_modules)
-    if strategy_txt:
-        msg += f"\n{strategy_txt}"
-    entry_reason_txt = str(entry_reason or "").strip()
-    if entry_reason_txt:
-        msg += f"\n<b>Motivo</b> {escape(entry_reason_txt[:450])}"
-    send_telegram(msg)
+        lines.append(f"Puntaje {score:.2f}")
+    if str(entry_reason or "").strip():
+        lines.append(f"<b>Motivo</b> {escape(str(entry_reason).strip()[:450])}")
+    send_telegram("\n".join(lines))
 
 
 def notify_trade_closed(
@@ -191,48 +188,35 @@ def notify_trade_closed(
     }
     reason_display = escape(reason_labels.get(reason, reason))
 
+    lines = [f"{badge(header)} · Cierre", f"<b>{escape(symbol)}  {direction}</b>"]
     if accounting_pending:
-        msg = f"\u23f3 <b>{header} · {direction} Cierre pendiente de conciliación</b> - {reason_display}\n"
+        lines.append("🟡 <b>Cierre pendiente de conciliación</b>")
     else:
         result = "WIN" if pnl_pct > 0 else "LOSS" if pnl_pct < 0 else "BE"
-        result_icon = E_GREEN if pnl_pct > 0 else E_RED if pnl_pct < 0 else "⚪"
-        msg = f"{result_icon} <b>{header} · Cierre {direction}</b> [{result}] - {reason_display}\n"
-    msg += f"<b>Activo:</b> {escape(symbol)}\n"
-    if accounting_pending and entry_price:
-        msg += f"<b>Entry:</b> {_price(entry_price)}\n"
-    elif entry_price and exit_price:
-        msg += f"<b>Entry:</b> {_price(entry_price)} -> <b>Exit:</b> {_price(exit_price)}\n"
-    if qty:
-        msg += f"<b>Qty:</b> {qty}"
-        if leverage:
-            msg += f" ({leverage:.0f}x)"
-        msg += "\n"
-    if not accounting_pending:
         pnl_label = "PnL ejecución" if accounting_execution_only else "PnL"
-        msg += f"<b>{pnl_label}:</b> {pnl_pct:+.2%}"
+        lines.append(f"{dot(pnl_pct)} <b>{pnl_label}:</b> {pnl_pct:+.2%}  [{result}]")
         if pnl_abs:
-            msg += f" | <b>{pnl_abs:+.4f} {asset}</b>"
+            lines.append(f"<b>{pnl_abs:+.4f} {asset}</b>")
         if accounting_execution_only:
-            msg += " (comisiones incluidas; funding excluido)"
-        if equity_before and pnl_abs and not accounting_execution_only:
-            equity_pct = pnl_abs / equity_before
-            msg += f" | {equity_pct:+.2%} equity"
+            lines.append("<i>comisiones incluidas; funding excluido</i>")
+    lines.extend([reason_display, ""])
+    if entry_price:
+        prices = f"📍 Entrada <code>{_price(entry_price)}</code>"
+        if not accounting_pending and exit_price:
+            prices += f" → <code>{_price(exit_price)}</code>"
+        lines.append(prices)
+    if qty:
+        lines.append(f"Cantidad {qty}" + (f"  ·  {leverage:.0f}×" if leverage else ""))
     if duration_min > 0:
-        if duration_min < 1:
-            msg += f"\n<b>Duración:</b> {round(duration_min*60)} s"
-        elif duration_min >= 60:
-            hours = int(duration_min // 60)
-            mins = int(duration_min % 60)
-            msg += f"\n<b>Duración:</b> {hours}h {mins}m"
-        else:
-            msg += f"\n<b>Duración:</b> {int(duration_min)}m"
+        elapsed = f"{round(duration_min*60)} s" if duration_min < 1 else f"{int(duration_min)}m"
+        if duration_min >= 60:
+            elapsed = f"{int(duration_min//60)}h {int(duration_min%60)}m"
+        lines.append(f"⏱ Duración {elapsed}")
     if equity_before and not accounting_pending and not accounting_execution_only:
-        new_equity = equity_before + pnl_abs
-        msg += f"\n<b>Equity:</b> {equity_before:.2f} {asset} -> {new_equity:.2f} {asset}"
-    strategy_txt = _strategy_block(strategy_name, active_modules)
-    if strategy_txt:
-        msg += f"\n{strategy_txt}"
-    send_telegram(msg)
+        lines.append(f"Patrimonio {equity_before:.2f} → {equity_before+pnl_abs:.2f} {asset}"
+                     f" ({pnl_abs/equity_before:+.2%})")
+    lines.extend(["", "🧭 " + _strategy_block(strategy_name, active_modules)])
+    send_telegram("\n".join(lines))
 
 
 def notify_risk_event(kind: str, severity: str, details: str = ""):

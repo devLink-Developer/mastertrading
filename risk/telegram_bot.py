@@ -67,6 +67,10 @@ REPORT_INTERVAL_PRESETS = [5, 10, 15, 30, 60, 120]
 REPORT_WINDOW_PRESETS = [15, 30, 60, 120, 240, 480]
 REPORT_DAILY_PRESETS = [(0, 0), (8, 0), (12, 0), (20, 0)]
 
+MENU_TITLE = ("🔵 <b>MasterTrading · Main DEMO</b>\n\n"
+              "Consultá la cuenta o revisá las estrategias.\n"
+              "🟣 Micro muestra simulaciones sin dinero real.") if settings.MODE == "demo" else "🟠 <b>MasterTrading · LIVE</b>"
+
 MAIN_MENU_KEYBOARD = InlineKeyboardMarkup(
     [
         [
@@ -75,7 +79,7 @@ MAIN_MENU_KEYBOARD = InlineKeyboardMarkup(
         ],
         [
             InlineKeyboardButton(f"{E_SIG} Señales de hoy", callback_data="signals"),
-            InlineKeyboardButton(f"{E_OPS} Últimos 10 cierres de hoy", callback_data="operations"),
+            InlineKeyboardButton(f"{E_OPS} Cierres de hoy", callback_data="operations"),
         ],
         [
             InlineKeyboardButton(f"{E_STATUS} Estado Bot", callback_data="status"),
@@ -85,7 +89,7 @@ MAIN_MENU_KEYBOARD = InlineKeyboardMarkup(
             InlineKeyboardButton(f"{E_STRAT} Estrategias", callback_data="features"),
             InlineKeyboardButton(f"{E_REPORT} Reportes", callback_data="reports"),
         ],
-    ]
+    ] + ([[InlineKeyboardButton("🟣 Micro · Simulación", callback_data="micro")]] if settings.MODE == "demo" else [])
 )
 
 FEATURE_TOGGLES = [
@@ -293,7 +297,7 @@ async def cmd_start(update: Update, context):
     if not _authorized(update):
         return
     await update.message.reply_text(
-        f"{E_BOT} <b>MasterTrading Bot</b>\n\nElegí una opción o consultá /micro",
+        MENU_TITLE,
         parse_mode="HTML",
         reply_markup=MAIN_MENU_KEYBOARD,
     )
@@ -306,7 +310,7 @@ async def cmd_hola(update: Update, context):
     text = (update.message.text or "").strip().lower()
     if text in ("hola", "hi", "hello", "menu"):
         await update.message.reply_text(
-            f"{E_BOT} <b>MasterTrading Bot</b>\n\nElegí una opción o consultá /micro",
+            MENU_TITLE,
             parse_mode="HTML",
             reply_markup=MAIN_MENU_KEYBOARD,
         )
@@ -333,6 +337,8 @@ async def button_handler(update: Update, context):
         msg = await _get_positions_text()
     elif data == "balance":
         msg = await _get_balance_text()
+    elif data == "micro" and settings.MODE == "demo":
+        msg = micro_summary(detail=True)
     elif data == "signals":
         msg = await _get_signals_text()
     elif data == "operations":
@@ -436,7 +442,7 @@ async def button_handler(update: Update, context):
         return
     elif data == "back":
         await query.edit_message_text(
-            f"{E_BOT} <b>MasterTrading Bot</b>\n\nElegí una opción o consultá /micro",
+            MENU_TITLE,
             parse_mode="HTML",
             reply_markup=MAIN_MENU_KEYBOARD,
         )

@@ -22,9 +22,9 @@ class PendingCloseNotificationTest(SimpleTestCase):
         send.assert_called_once()
         message = send.call_args.args[0]
         self.assertIn("Cierre pendiente de conciliación", message)
-        for expected in ("ADAUSDT", "LONG", "0.1800", "Qty:</b> 12", "1h 30m", "Main DEMO", "Tendencia"):
+        for expected in ("ADAUSDT", "LONG", "0.1800", "Cantidad 12", "1h 30m", "Main DEMO", "Tendencia"):
             self.assertIn(expected, message)
-        for forbidden in ("WIN", "LOSS", "PnL", "Exit:", "Equity:", "+0.00", "None"):
+        for forbidden in ("WIN", "LOSS", "PnL", "→", "Patrimonio", "+0.00", "None"):
             self.assertNotIn(forbidden, message)
 
     @patch("risk.notifications._runtime_context", return_value=("Eudy LIVE", "USDT"))
@@ -52,7 +52,7 @@ class PendingCloseNotificationTest(SimpleTestCase):
         self.assertIn("[LOSS]", message)
         self.assertIn("<b>PnL:</b> -1.00%", message)
         self.assertIn("<b>-1.0000 VST</b>", message)
-        self.assertIn("<b>Exit:</b> 99.0000", message)
+        self.assertIn("→ <code>99.0000</code>", message)
 
     @patch("risk.notifications._runtime_context", return_value=("Main DEMO", "VST"))
     @patch("risk.notifications.send_telegram")

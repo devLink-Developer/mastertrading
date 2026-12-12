@@ -55,3 +55,11 @@ def activity(counts):
         if key != "allocator":
             groups[key] = groups.get(key,0) + n
     return " · ".join(f"{label(k)} {n}" for k,n in sorted(groups.items()) if n) or "Sin señales de módulos"
+
+
+def badge(name):
+    return ("🔵" if settings.MODE == "demo" else "🟠") + f" <b>{name}</b>"
+
+
+def dot(value):
+    return "🟢" if value > 0 else "🔴" if value < 0 else "⚪"
