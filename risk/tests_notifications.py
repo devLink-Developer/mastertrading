@@ -19,13 +19,7 @@ class NotificationStrategyMetadataTest(SimpleTestCase):
 
         self.assertTrue(send_mock.called)
         msg = send_mock.call_args.args[0]
-        self.assertIn("Estrategia (tecnica):</b> alloc_long", msg)
-        self.assertIn("Tipo estrategia:</b> Allocator", msg)
-        self.assertIn("Nombre comercial:</b> Gestor Dinamico de Estrategias", msg)
-        self.assertIn("Trend (Seguidor de Tendencia)", msg)
-        self.assertIn("Mean Reversion (Reversion a la Media)", msg)
-        self.assertIn("Carry (Captura de Funding)", msg)
-        self.assertIn("SMC (Smart Money Concepts)", msg)
+        self.assertIn("Selector de estrategias · Tendencia + Reversión a la media + Carry + SMC", msg)
 
     @patch("risk.notifications.send_telegram")
     def test_opened_message_includes_entry_reason(self, send_mock):
@@ -41,7 +35,7 @@ class NotificationStrategyMetadataTest(SimpleTestCase):
 
         self.assertTrue(send_mock.called)
         msg = send_mock.call_args.args[0]
-        self.assertIn("Razon de posicion:</b>", msg)
+        self.assertIn("Motivo</b>", msg)
         self.assertIn("signal=alloc_short", msg)
         self.assertIn("confluencia: carry short (0.99), trend short (0.62)", msg)
 
@@ -61,6 +55,4 @@ class NotificationStrategyMetadataTest(SimpleTestCase):
 
         self.assertTrue(send_mock.called)
         msg = send_mock.call_args.args[0]
-        self.assertIn("Estrategia (tecnica):</b> mod_meanrev_long", msg)
-        self.assertIn("Tipo estrategia:</b> Mean Reversion", msg)
-        self.assertIn("Nombre comercial:</b> Reversion a la Media", msg)
+        self.assertIn("Estrategia</b> Reversión a la media", msg)
