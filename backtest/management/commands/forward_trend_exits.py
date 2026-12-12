@@ -77,7 +77,7 @@ def events(end):
                 yield int(ts.timestamp()), symbol[:-4], 1 if side == "long" else -1
 
 
-def evaluate(rows, end, fetch=history):
+def evaluate(rows, end, fetch=history, observer=None):
     data = {}
     free = defaultdict(int)
     slots = []
@@ -110,6 +110,8 @@ def evaluate(rows, end, fetch=history):
         for rule in arms:
             result = trade(bars, fund, at, side, rule)
             arms[rule].append((weight, result))
+            if rule == 180 and observer is not None:
+                observer(s, ts, at, side, weight, result)
             daily[(at-START)//86400] += (1 if rule == 180 else -1)*weight*result[0]
     return dict(status="complete" if end == END else "preliminary",
                 end_exclusive=datetime.fromtimestamp(end, timezone.utc).isoformat(),
