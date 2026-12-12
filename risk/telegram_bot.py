@@ -452,6 +452,8 @@ async def button_handler(update: Update, context):
 
 async def _get_positions_text() -> str:
     from execution.models import Position
+    from risk.notifications import _runtime_context
+    _, asset = await asyncio.to_thread(_runtime_context)
 
     positions = await asyncio.to_thread(
         lambda: list(Position.objects.filter(is_open=True).select_related("instrument"))
@@ -463,17 +465,17 @@ async def _get_positions_text() -> str:
     total_pnl = Decimal("0")
     for p in positions:
         side_str = "LONG" if p.side == "long" else "SHORT"
-        state = "GANANDO" if p.unrealized_pnl >= 0 else "PERDIENDO"
+        state = "GANANDO" if p.unrealized_pnl > 0 else "PERDIENDO" if p.unrealized_pnl < 0 else "NEUTRA"
         state_icon = E_GREEN if p.unrealized_pnl >= 0 else E_RED
         side_icon = E_UP if side_str == "LONG" else E_DOWN
         lines.append(
             f"{state_icon} <b>{p.instrument.symbol}</b> {side_icon} {side_str} [{state}]\n"
             f"Qty: {p.qty} | Entry: {p.avg_price:.4f}\n"
-            f"Last: {p.last_price:.4f} | PnL: {float(p.pnl_pct):+.2%} ({float(p.unrealized_pnl):+.4f} USDT)"
+            f"Last: {p.last_price:.4f} | PnL: {float(p.pnl_pct):+.2%} ({float(p.unrealized_pnl):+.4f} {asset})"
         )
         total_pnl += p.unrealized_pnl
     total_icon = E_GREEN if total_pnl >= 0 else E_RED
-    lines.append(f"\n{total_icon} <b>PnL mostrado:</b> {float(total_pnl):+.4f} USDT")
+    lines.append(f"\n{total_icon} <b>PnL mostrado:</b> {float(total_pnl):+.4f} {asset}")
     return "\n".join(lines)
 
 

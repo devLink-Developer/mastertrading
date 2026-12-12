@@ -15,7 +15,7 @@ def micro_summary(detail=False):
         if not 0 <= time.time()*1000-data["last_event"] < 150000:
             return title+"\nDatos desactualizados"
         counts = data["counts"]
-        lines = [title, f'{counts.get("signal",0)} barridos · {data["filtered"]} pasan filtros',
+        lines = [title, f'Barridos {counts.get("signal",0)} · Filtrados {data["filtered"]}',
                  f'Maker {counts.get("maker_fills",0)} · Taker {counts.get("taker_fills",0)} · '
                  f'Sin ejecución maker {counts.get("expired",0)+counts.get("post_rejected",0)}']
         if detail:
