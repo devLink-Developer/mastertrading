@@ -20,7 +20,7 @@ from risk.management.commands.min_qty_risk_report import build_min_qty_risk_rows
 from signals.models import Signal
 
 from .notifications import send_telegram
-from .alert_text import account, activity
+from .alert_text import account, activity, badge
 from .report_controls import resolve_report_config
 
 
@@ -186,14 +186,14 @@ def _build_performance_report(window_minutes: int) -> str:
     win_rate_text = f"{win_rate:.1f}%" if (wins + losses) > 0 else ("pendiente" if pending_count else "\u2014")
 
     lines = [
-        f"\U0001F4CA <b>{account()} \u00B7 \u00FAltimos {window_minutes} min</b>",
+        f"{badge(account())} · Últimos {window_minutes} min",
         f"{service} {env} \u00B7 {now.strftime('%Y-%m-%d %H:%M')} UTC",
         "",
         "\U0001F4B0 <b>Cuenta</b>",
-        f"Equity: <b>{equity:.2f} {asset}</b>",
+        f"Patrimonio <b>{equity:.2f} {asset}</b>",
         f"Disponible: {free:.2f} {asset} \u00B7 Exposici\u00F3n: {lev:.2f}x",
         (
-            f"{_pnl_icon(equity_change)} Variaci\u00F3n de equity: "
+            f"{_pnl_icon(equity_change)} Variación "
             f"{equity_change:+.4f} {asset} ({equity_change_pct:+.2f}%)"
         ),
         "",
@@ -202,8 +202,8 @@ def _build_performance_report(window_minutes: int) -> str:
          else f"{_pnl_icon(pnl_abs)} Cerrado: {pnl_abs:+.4f} {asset} (ejecuci\u00F3n antes de funding)"),
         f"{_pnl_icon(unrealized)} Abierto: {unrealized:+.4f} {asset}",
         (
-            f"Operaciones cerradas: {ops_count} "
-            f"({wins} ganadas \u00B7 {losses} perdidas \u00B7 {be} neutras) \u00B7 Pendientes: {pending_count}"
+            f"Cierres {ops_count} · "
+            f"🟢 {wins}  ·  🔴 {losses}  ·  ⚪ {be}  ·  🟡 {pending_count} pendientes"
         ),
         f"Acierto: {win_rate_text}",
         "",
