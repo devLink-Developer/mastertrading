@@ -190,7 +190,7 @@ def load_candles(
             instrument=instrument,
             timeframe=tf,
             ts__gte=start,
-            ts__lte=end,
+            ts__lt=end,
         )
         .order_by("ts")
         .values("ts", "open", "high", "low", "close", "volume")
@@ -226,14 +226,19 @@ def load_funding_rates(
     return df
 
 
+_TIMEFRAME_SECONDS = {
+    "1m": 60, "3m": 180, "5m": 300, "15m": 900,
+    "1h": 3600, "4h": 14400, "1d": 86400,
+}
+
+
 def _closed_bar_position(ts_array: np.ndarray, at: np.datetime64, timeframe: str) -> int:
     """Return the end index of candles fully closed by decision time ``at``.
 
     Candle timestamps denote interval starts. Using the opening timestamp
     would expose the final OHLC of a still forming higher-timeframe candle.
     """
-    seconds = {"1m": 60, "3m": 180, "5m": 300, "15m": 900,
-               "1h": 3600, "4h": 14400, "1d": 86400}.get(timeframe)
+    seconds = _TIMEFRAME_SECONDS.get(timeframe)
     if seconds is None:
         raise ValueError(f"Unsupported candle timeframe: {timeframe}")
     return int(np.searchsorted(ts_array, at - np.timedelta64(seconds, "s"), side="right"))
@@ -590,7 +595,11 @@ def run_backtest(
         df_ltf = candle_cache[inst.id].get(ltf, pd.DataFrame())
         if not df_ltf.empty:
             # Only bars within the test window
-            mask = df_ltf.index >= start
+            # An opening price is tradable only if its candle can complete
+            # within the requested window (including the final exit check).
+            mask = (df_ltf.index >= start) & (
+                df_ltf.index + pd.Timedelta(seconds=_TIMEFRAME_SECONDS[ltf]) <= end
+            )
             all_timestamps.update(df_ltf.index[mask].tolist())
 
     if not all_timestamps:
@@ -648,7 +657,7 @@ def run_backtest(
     # TTL = 2 bars allows signal from bar N to coexist with bar N+1 signals,
     # approximating live behaviour where independently-fired modules overlap
     # within the 130s allocator window.
-    _bar_seconds = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400}
+    _bar_seconds = _TIMEFRAME_SECONDS
     _ltf_bar_sec = _bar_seconds.get(ltf, 300)
     signal_ttl_seconds = _ltf_bar_sec * 2  # 2 bars (600s for 5m)
 
@@ -767,13 +776,18 @@ def run_backtest(
             df_ltf_full = ltf_info["df"]
             ts_ltf = ltf_info["ts"]
 
-            # Fast positional lookup
-            pos_idx = np.searchsorted(ts_ltf, bar_ts_naive, side="right")
-            if pos_idx == 0 or ts_ltf[pos_idx - 1] != bar_ts_naive:
-                continue  # bar not found for this instrument
+            # At this candle's open, only the preceding completed candle can
+            # drive signals and exits. Fill new orders at the current open.
+            open_idx = np.searchsorted(ts_ltf, bar_ts_naive, side="left")
+            if open_idx == len(ts_ltf) or ts_ltf[open_idx] != bar_ts_naive:
+                continue
+            pos_idx = _closed_bar_position(ts_ltf, bar_ts_naive, ltf)
+            expected_prev = bar_ts_naive - np.timedelta64(_TIMEFRAME_SECONDS[ltf], "s")
+            if pos_idx == 0 or ts_ltf[pos_idx - 1] != expected_prev:
+                continue  # missing preceding candle; do not trade stale context
 
             bar = df_ltf_full.iloc[pos_idx - 1]
-            close_price = float(bar["close"])
+            entry_price = float(df_ltf_full.iloc[open_idx]["open"])
 
             # -- 1. Check existing position (cheap — always runs) --
             has_position = inst.id in positions
@@ -1062,8 +1076,8 @@ def run_backtest(
                         continue  # position too young to flip
 
                 if pos.side != new_side:
-                    # Direction flipped — close at bar close
-                    result = pos.force_close(close_price, bar_ts, reason="signal_flip")
+                    # Direction flipped — close at the next candle open.
+                    result = pos.force_close(entry_price, bar_ts, reason="signal_flip")
                     trades.append(result)
                     equity += result.pnl_abs
                     del positions[inst.id]
@@ -1125,45 +1139,45 @@ def run_backtest(
             if stop_dist <= 0:
                 continue
             risk_amount = inst_risk * equity
-            qty = (risk_amount / (stop_dist * close_price)) * session_risk_mult * _hmm_risk_mult
+            qty = (risk_amount / (stop_dist * entry_price)) * session_risk_mult * _hmm_risk_mult
             # Round to reasonable precision (3 decimals for BTC, no floor to 1)
             qty = round(qty, 3)
             if qty <= 0:
                 continue
 
             # Margin check
-            notional = close_price * qty
+            notional = entry_price * qty
             leverage = settings.MAX_EFF_LEVERAGE
             required_margin = notional / leverage if leverage > 0 else notional
             if required_margin > equity * 0.95:  # leave 5% buffer
                 # Try reducing qty to fit margin
                 max_notional = equity * 0.95 * leverage
-                qty = round(max_notional / close_price, 3)
-                notional = close_price * qty
+                qty = round(max_notional / entry_price, 3)
+                notional = entry_price * qty
                 if qty <= 0:
                     continue
 
             # Per-instrument exposure cap
             max_exposure = equity * settings.MAX_EXPOSURE_PER_INSTRUMENT_PCT * leverage
             if notional > max_exposure:
-                qty = round(max_exposure / close_price, 3)
-                notional = close_price * qty
+                qty = round(max_exposure / entry_price, 3)
+                notional = entry_price * qty
                 if qty <= 0:
                     continue
 
             # TP / SL prices
             if side == "buy":
-                tp_price = close_price * (1 + tp_pct)
-                sl_price = close_price * (1 - sl_pct)
+                tp_price = entry_price * (1 + tp_pct)
+                sl_price = entry_price * (1 - sl_pct)
             else:
-                tp_price = close_price * (1 - tp_pct)
-                sl_price = close_price * (1 + sl_pct)
+                tp_price = entry_price * (1 - tp_pct)
+                sl_price = entry_price * (1 + sl_pct)
 
             pos = SimPosition(
                 instrument_id=inst.id,
                 side=side,
                 qty=qty,
-                entry_price=close_price,
+                entry_price=entry_price,
                 entry_ts=bar_ts,
                 sl_price=sl_price,
                 tp_price=tp_price,
@@ -1185,18 +1199,28 @@ def run_backtest(
             if verbose:
                 logger.info(
                     "  OPEN %s %s qty=%d price=%.4f sl=%.4f tp=%.4f score=%.3f session=%s risk_mult=%.2f",
-                    inst.symbol, side, qty, close_price, sl_price, tp_price, score, session, session_risk_mult,
+                    inst.symbol, side, qty, entry_price, sl_price, tp_price, score, session, session_risk_mult,
                 )
 
-    # Close any remaining open positions at last known price
+    # Process the final completed candle, then liquidate any remainder at its
+    # close. The final candle is not processed in the opening-time loop above.
+    end_naive = np.datetime64(end.replace(tzinfo=None))
     for inst_id, pos in list(positions.items()):
         inst = next((i for i in instruments if i.id == inst_id), None)
         if inst:
-            df_ltf_full = candle_cache[inst.id].get(ltf, pd.DataFrame())
-            if not df_ltf_full.empty:
-                last_close = float(df_ltf_full["close"].iloc[-1])
-                last_ts = df_ltf_full.index[-1]
-                trade = pos.force_close(last_close, last_ts, reason="end_of_data")
+            info = ltf_idx_map.get(inst.id)
+            if info is None:
+                continue
+            last_pos = _closed_bar_position(info["ts"], end_naive, ltf)
+            if last_pos == 0:
+                continue
+            last_bar = info["df"].iloc[last_pos - 1]
+            last_ts = info["df"].index[last_pos - 1] + pd.Timedelta(seconds=_TIMEFRAME_SECONDS[ltf])
+            exit_results = pos.check_exit(last_bar, last_ts, trailing_stop)
+            trades.extend(exit_results)
+            equity += sum(t.pnl_abs for t in exit_results)
+            if pos.qty > 0:
+                trade = pos.force_close(float(last_bar["close"]), last_ts, reason="end_of_data")
                 trades.append(trade)
                 equity += trade.pnl_abs
 
