@@ -101,4 +101,6 @@ class Command(BaseCommand):
     help = "Monitor Eudy's new live positions for rapid net-profit and timed exits."
 
     def handle(self, *args, **options):
+        from core.eudy_runtime import wait_for_database
+        wait_for_database()
         asyncio.run(supervise())

@@ -13,6 +13,8 @@ from django.db.models import Max
 
 from adapters import get_default_adapter, get_default_adapter_signature
 from core.models import Instrument
+from core import eudy_runtime
+from core.exchange_runtime import get_runtime_exchange_context
 from .models import Candle, FundingRate
 
 logger = logging.getLogger(__name__)
@@ -144,8 +146,14 @@ def fetch_ohlcv_and_funding():
             logger.info("fetch_ohlcv_and_funding skipped - previous dispatch still active")
             return
     logger.info("fetch_ohlcv_and_funding dispatching %d instrument tasks", len(ids))
-    for inst_id in ids:
-        fetch_instrument_data.delay(inst_id)
+    stagger = (eudy_runtime.live_stack()
+               and get_runtime_exchange_context().get("risk_namespace") == eudy_runtime.NAMESPACE)
+    for index, inst_id in enumerate(ids):
+        if stagger:
+            # Spread the ten symbols over 18s, keeping the full batch within its 55s TTL.
+            fetch_instrument_data.apply_async(args=(inst_id,), countdown=min(18, 2 * index))
+        else:
+            fetch_instrument_data.delay(inst_id)
 
 
 # ---------------------------------------------------------------------------
@@ -172,6 +180,8 @@ def fetch_instrument_data(instrument_id: int):
             return
 
         adapter = _adapter()
+        eudy = (eudy_runtime.live_stack()
+                and get_runtime_exchange_context().get("risk_namespace") == eudy_runtime.NAMESPACE)
         tf_list = getattr(settings, "DEFAULT_TIMEFRAMES", ["1m", "5m", "15m", "1h", "4h", "1d"])
         symbol = instrument.symbol
         now_utc = datetime.now(tz=timezone.utc)
@@ -201,7 +211,12 @@ def fetch_instrument_data(instrument_id: int):
                         lag_seconds,
                         limit,
                     )
-                ohlcvs = adapter.fetch_ohlcv(symbol, timeframe=tf, since=since_ms, limit=limit)
+                if eudy:
+                    ohlcvs = eudy_runtime.read_with_retry(
+                        adapter.fetch_ohlcv, "100410", symbol, timeframe=tf, since=since_ms, limit=limit,
+                    )
+                else:
+                    ohlcvs = adapter.fetch_ohlcv(symbol, timeframe=tf, since=since_ms, limit=limit)
                 candles = [
                     Candle(
                         instrument=instrument,

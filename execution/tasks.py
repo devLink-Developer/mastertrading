@@ -22,6 +22,7 @@ from django.utils.dateparse import parse_datetime
 import redis
 
 from adapters import get_default_adapter, get_default_adapter_signature
+from core import eudy_runtime
 from core.ai_feedback import record_ai_feedback_event
 from core.models import Instrument, AiFeedbackEvent
 from core.exchange_runtime import (
@@ -1374,6 +1375,10 @@ def _create_risk_event(
             details=details_obj,
         )
         # Throttle Telegram: only notify once per kind+instrument every 30 min
+        if kind == "data_stale" and risk_ns == eudy_runtime.NAMESPACE:
+            affected = details_obj.get("affected") or symbol
+            notify_details = f"Precios atrasados. Entradas suspendidas para {affected}."
+            symbol = f"batch:{affected}"
         throttle_key = f"risk:notified:{risk_ns}:{kind}:{symbol}"
         if client and client.set(throttle_key, "1", nx=True, ex=1800):
             notify_risk_event(kind, severity, notify_details)
@@ -4649,7 +4654,10 @@ def _evaluate_balance_and_guardrails(
     balance_asset = str(runtime_ctx.get("primary_asset") or "USDT")
 
     try:
-        bal = adapter.fetch_balance()
+        if risk_ns == eudy_runtime.NAMESPACE and eudy_runtime.live_stack():
+            bal = eudy_runtime.read_with_retry(adapter.fetch_balance, "109500")
+        else:
+            bal = adapter.fetch_balance()
         free_usdt, equity_usdt, balance_asset = extract_balance_values(
             bal,
             balance_assets,
@@ -4717,7 +4725,16 @@ def _evaluate_balance_and_guardrails(
         )
     except Exception as exc:
         logger.warning("Balance check failed (manage-only): %s", exc)
-        notify_error(f"Balance check failed: {exc}")
+        if risk_ns == eudy_runtime.NAMESPACE:
+            client = _redis_client()
+            try:
+                alert = client is None or client.set("risk:notified:bingx:live:live:eudy:balance", "1", nx=True, ex=600)
+            except Exception:
+                alert = True
+            if alert:
+                notify_error("Eudy", "No se pudo verificar el saldo. Se bloquean nuevas entradas en este ciclo.")
+        else:
+            notify_error(f"Balance check failed: {exc}")
         record_ai_feedback_event(
             event_type="balance_check_error",
             level="error",
@@ -5645,7 +5662,7 @@ def _symbol_health_precheck(inst: Instrument) -> tuple[bool, str]:
     )
 
 
-def _symbol_side_health_precheck(inst: Instrument, side: str) -> tuple[bool, str]:
+def _symbol_side_health_precheck(inst: Instrument, side: str, *, fast_exit=False) -> tuple[bool, str]:
     if not get_runtime_bool(
         "SYMBOL_SIDE_HEALTH_GUARD_ENABLED",
         bool(getattr(settings, "SYMBOL_SIDE_HEALTH_GUARD_ENABLED", False)),
@@ -5694,17 +5711,17 @@ def _symbol_side_health_precheck(inst: Instrument, side: str) -> tuple[bool, str
     if reset_at is not None and reset_at > cutoff:
         cutoff = reset_at
 
-    reports = list(
-        OperationReport.objects.with_accounted_pnl().filter(
-            instrument=inst,
-            mode=settings.MODE,
-            side=side_txt,
-            closed_at__gte=cutoff,
-        )
-        .order_by("-closed_at")
-        .values_list("pnl_pct", flat=True)
-    )
+    history = OperationReport.objects.with_accounted_pnl().filter(
+        instrument=inst, mode=settings.MODE, side=side_txt, closed_at__gte=cutoff,
+    ).order_by("-closed_at")
+    rows = list(history.values_list("pnl_pct", "reason", "accounting_status", "closed_at"))
+    reports = [row[0] for row in rows]
     sample_size = len(reports)
+    if fast_exit and sample_size == 1:
+        pnl, reason, status, closed = rows[0]
+        if (pnl < 0 and reason == "fast_timeout" and status == "confirmed"
+                and closed <= dj_tz.now() - timedelta(hours=6)):
+            return True, "eudy_single_timeout_cooldown_complete"
     reset_suffix = f":reset={reset_at.isoformat()}" if reset_at is not None else ""
     if sample_size < min_trades:
         return True, f"insufficient_sample:{symbol}:{side_txt}:{sample_size}<{min_trades}{reset_suffix}"
@@ -5727,6 +5744,21 @@ def _symbol_side_health_precheck(inst: Instrument, side: str) -> tuple[bool, str
     )
 
 
+def _eudy_scalp_confirmation(inst, strategy, reasons, trend):
+    """Limited alternative to strong-trend confirmation for ten-minute XRP shorts."""
+    if inst.symbol != "XRPUSDT" or strategy != "alloc_short" or trend.get("direction") != "short":
+        return False
+    rows = reasons.get("module_rows") or []
+    if (len(rows) != 2 or not all(isinstance(row, dict) and row.get("direction") == "short" for row in rows)
+            or {row.get("module") for row in rows} != {"trend", "carry"}):
+        return False
+    confidence = _to_float(trend.get("confidence"))
+    adx = _to_float(trend.get("adx_htf"))
+    volume = _to_float(trend.get("volume_ratio"))
+    return (0.70 <= confidence <= 1 and 25 <= adx <= 100
+            and math.isfinite(volume) and volume >= 0.90 and trend.get("volume_ok_for_solo") is True)
+
+
 def _entry_quality_profile_precheck(
     *,
     inst: Instrument,
@@ -5734,6 +5766,7 @@ def _entry_quality_profile_precheck(
     current_session: str,
     sig_payload: dict[str, Any] | None,
     account_alias: str = "",
+    fast_exit: bool = False,
 ) -> tuple[bool, str]:
     """Fail-closed allowlist for a deliberately narrow, evidence-backed live profile."""
     eudy_recovery = is_eudy_recovery_account(account_alias)
@@ -5763,6 +5796,10 @@ def _entry_quality_profile_precheck(
         )
         trend_direction = str(trend_context.get("direction", "")).strip().lower()
         trend_is_strong = bool(trend_context.get("is_strong"))
+        if (not trend_is_strong and fast_exit and account_alias == "eudy"
+                and current_session in {"asia", "london", "overlap", "ny_open", "ny"}
+                and _eudy_scalp_confirmation(inst, strategy, reasons, trend_context)):
+            trend_is_strong = True
         if trend_direction != signal_direction or not trend_is_strong:
             return False, (
                 f"eudy_carry_trend_not_strong:{signal_direction}:"
@@ -7119,12 +7156,17 @@ def _attempt_entry_open(
         )
         return _deny(f"long_bias_short:{long_bias_short_reason}")
 
+    from execution import eudy_fast_exit
+    fast_exit = (account_alias == "eudy" and account_service == "bingx"
+                 and is_eudy_recovery_account(account_alias)
+                 and eudy_fast_exit.enabled(account_alias, account_service))
     entry_quality_ok, entry_quality_reason = _entry_quality_profile_precheck(
         inst=inst,
         strategy_name=strategy_name,
         current_session=current_session,
         sig_payload=sig_payload if isinstance(sig_payload, dict) else {},
         account_alias=account_alias,
+        fast_exit=fast_exit,
     )
     if not entry_quality_ok:
         logger.info(
@@ -7169,7 +7211,9 @@ def _attempt_entry_open(
         )
         return _deny(f"symbol_health:{symbol_health_reason}")
 
-    symbol_side_health_ok, symbol_side_health_reason = _symbol_side_health_precheck(inst, side)
+    symbol_side_health_ok, symbol_side_health_reason = _symbol_side_health_precheck(
+        inst, side, fast_exit=fast_exit,
+    )
     if not symbol_side_health_ok:
         logger.info(
             "Symbol side health guard blocked entry on %s %s: reason=%s",
@@ -9624,6 +9668,12 @@ def execute_orders():
             log_fn = logger.warning if emit_stale_event else logger.debug
             log_fn("Market data stale for %s, skipping", inst.symbol)
             if emit_stale_event:
+                if risk_ns == eudy_runtime.NAMESPACE:
+                    stale_details["affected"] = ", ".join(
+                        item.symbol for item in enabled_instruments
+                        if item.latest_1m_ts is None
+                        or (now_cycle - item.latest_1m_ts).total_seconds() > settings.DATA_STALE_SECONDS
+                    )
                 _create_risk_event(
                     "data_stale",
                     "medium",

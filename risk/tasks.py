@@ -10,7 +10,9 @@ import redis
 from celery import shared_task
 from django.conf import settings
 from django.core.management import call_command
-from django.db.models import Sum
+from django.db.models import Count, Sum
+from core.models import Instrument
+from core.eudy_runtime import NAMESPACE
 from django.utils import timezone as dj_tz
 
 from core.exchange_runtime import get_runtime_exchange_context
@@ -111,16 +113,36 @@ def _build_performance_report(window_minutes: int) -> str:
     account_alias = str(runtime.get("account_alias") or "cuenta").strip()
     account_label = escape(account_alias.replace("_", " ").title())
 
-    signals_qs = Signal.objects.filter(ts__gte=since)
-    alloc_long = int(signals_qs.filter(strategy="alloc_long").count())
-    alloc_short = int(signals_qs.filter(strategy="alloc_short").count())
-    alloc_flat = int(signals_qs.filter(strategy="alloc_flat").count())
+    if runtime.get("risk_namespace") == NAMESPACE:
+        # The existing index starts with instrument_id. Include disabled instruments
+        # too, since they may have generated signals earlier in the report window.
+        instruments = list(Instrument.objects.values_list("pk", flat=True))
+        counts = dict(Signal.objects.filter(instrument_id__in=instruments, ts__gte=since)
+                      .order_by().values("strategy").annotate(total=Count("*"))
+                      .values_list("strategy", "total"))
+        alloc_long = counts.get("alloc_long", 0)
+        alloc_short = counts.get("alloc_short", 0)
+        alloc_flat = counts.get("alloc_flat", 0)
 
-    mod_trend = _module_count(signals_qs, "mod_trend_")
-    mod_meanrev = _module_count(signals_qs, "mod_meanrev_")
-    mod_carry = _module_count(signals_qs, "mod_carry_")
-    mod_grid = _module_count(signals_qs, "mod_grid_")
-    smc = _module_count(signals_qs, "smc_")
+        def count_prefix(prefix):
+            return sum(n for name, n in counts.items() if name.startswith(prefix))
+
+        mod_trend = count_prefix("mod_trend_")
+        mod_meanrev = count_prefix("mod_meanrev_")
+        mod_carry = count_prefix("mod_carry_")
+        mod_grid = count_prefix("mod_grid_")
+        smc = count_prefix("smc_")
+    else:
+        signals_qs = Signal.objects.filter(ts__gte=since)
+        alloc_long = int(signals_qs.filter(strategy="alloc_long").count())
+        alloc_short = int(signals_qs.filter(strategy="alloc_short").count())
+        alloc_flat = int(signals_qs.filter(strategy="alloc_flat").count())
+
+        mod_trend = _module_count(signals_qs, "mod_trend_")
+        mod_meanrev = _module_count(signals_qs, "mod_meanrev_")
+        mod_carry = _module_count(signals_qs, "mod_carry_")
+        mod_grid = _module_count(signals_qs, "mod_grid_")
+        smc = _module_count(signals_qs, "smc_")
 
     orders_filled = int(
         Order.objects.filter(opened_at__gte=since, status=Order.OrderStatus.FILLED).count()
