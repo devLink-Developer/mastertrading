@@ -30,6 +30,7 @@ class Command(BaseCommand):
             # Include immature signals for a coverage check, never for returns.
             rows = list(events(current+HOLD+STEP))
             coverage = dict(raw=0, oi=0, full=0)
+            pending = {key: dict(accepted=0,rejected=0,missing=0) for key in ("oi","combined")}
             for ts,s,d in rows:
                 if ts<=review.first:
                     continue
@@ -40,9 +41,15 @@ class Command(BaseCommand):
                 coverage["raw"] += 1
                 coverage["oi"] += "oi" in context
                 coverage["full"] += "combined" in context
+                if at+HOLD>=end:
+                    for key, counts in pending.items():
+                        verdict = "missing" if key not in context else (
+                            "accepted" if context[key] else "rejected")
+                        counts[verdict] += 1
             replay = evaluate(rows,end,observer=review.record)
             data = review.summary()
             data.update(status=replay["status"],end_exclusive=replay["end_exclusive"],
-                        raw_signal_coverage=coverage, feed_age_s=round(now-review.last),
+                        raw_signal_coverage=coverage, pending_raw_signals=pending,
+                        feed_age_s=round(now-review.last),
                         original_180=replay["results"][180])
         self.stdout.write(json.dumps(data,allow_nan=False))
