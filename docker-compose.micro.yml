@@ -1,0 +1,19 @@
+services:
+  micro:
+    build: ./micro_scalping
+    environment:
+      MODE: ${MODE:?Main DEMO required}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 0.40
+    mem_limit: 192m
+    volumes:
+      - observations:/data
+    logging:
+      options:
+        max-size: "3m"
+        max-file: "2"
+volumes:
+  observations:
