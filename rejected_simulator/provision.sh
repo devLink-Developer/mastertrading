@@ -12,6 +12,9 @@ for a in main eudy; do
     docker exec -i "$container" sh -c 'exec psql -X -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
   }
   test "$(echo 'select current_database();' | sql)" = "$expected"
+  target=/opt/trading_bot
+  if [ "$a" = eudy ]; then target=/opt/trading_bot_eudy; fi
+  install -d -m 0755 -o 65532 -g 65532 "$target/reports/rejected"
   root=/var/lib/mastertrading-rejected/$a
   install -d -m 0700 "$root"
   install -d -m 0700 -o 65532 -g 65532 "$root/data"

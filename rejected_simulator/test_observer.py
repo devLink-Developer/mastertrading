@@ -117,3 +117,17 @@ class ObserverTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 public("v2/quote/contracts")
             self.assertEqual(request.call_count,3)
+
+
+    def test_separate_mix_and_module(self):
+        self.add()
+        self.add(2)
+        self.add(3,"mod_trend_long")
+        self.add(4)
+        order(self.db,(12,START,"ZECUSDT","4-ZECUSDT","filled"))
+        settle(self.db,pending(self.db,self.now),self.bars,{})
+        groups=report(self.db,self.now)["estrategias_60m"]
+        mix=groups["combinaciones"]["carry+trend"]
+        self.assertEqual((mix["senales"],mix["operaciones"]),(2,1))
+        self.assertAlmostEqual(mix["neto_usdt"],-.0035)
+        self.assertEqual(groups["componentes"]["carry+trend"]["senales"],1)

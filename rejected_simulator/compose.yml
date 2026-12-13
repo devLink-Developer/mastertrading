@@ -24,20 +24,24 @@ services:
     build: .
     networks: [main_db]
     environment:
+      REPORT_DIR: /summary
       ACCOUNT: rortigoza
       SOURCE_DB: mastertrading
       FIRST_ID: "6008000"
     volumes:
+      - /opt/trading_bot/reports/rejected:/summary
       - /var/lib/mastertrading-rejected/main/data:/out
       - /var/lib/mastertrading-rejected/main/reader:/run/reader:ro
   eudy:
     <<: *worker
     networks: [eudy_db]
     environment:
+      REPORT_DIR: /summary
       ACCOUNT: eudy
       SOURCE_DB: mastertrading_eudy
       FIRST_ID: "6192000"
     volumes:
+      - /opt/trading_bot_eudy/reports/rejected:/summary
       - /var/lib/mastertrading-rejected/eudy/data:/out
       - /var/lib/mastertrading-rejected/eudy/reader:/run/reader:ro
 networks:

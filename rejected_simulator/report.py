@@ -50,6 +50,19 @@ def report(db, now, hours=24):
             carteras_por_origen={src:portfolio([r for r in primary if r["source"]==src],equity)
                                  for src in sorted({r["source"] for r in primary})},
             grupos={k:metrics(v) for k,v in grouped.items() if k!="principales"})
+        if minutes == 60:
+            mixes, modules = defaultdict(list), defaultdict(list)
+            for r in done:
+                if r["status"] == "modulo":
+                    modules[r["modules"]].append(r)
+                else:
+                    key = "microvol" if r["source"] == "microvol" else r["modules"]
+                    mixes[key].append(r)
+            def scenarios(groups):
+                return {key:dict(senales=len(items), **portfolio(items,equity))
+                        for key,items in sorted(groups.items())}
+            summary["estrategias_60m"] = dict(combinaciones=scenarios(mixes),
+                                               componentes=scenarios(modules))
     return summary
 
 
@@ -59,6 +72,15 @@ def publish(db,folder,now,errors):
     temp=folder/"status.tmp"
     temp.write_text(json.dumps(summary,ensure_ascii=False,indent=2))
     temp.replace(folder/"status.json")
+    if os.getenv("REPORT_DIR"):
+        path=Path(os.environ["REPORT_DIR"])
+        snapshot={key:summary[key] for key in ("cuenta","utc","horas","estados",
+                                               "estrategias_60m","errores")}
+        snapshot["resumen"]={k:summary["horizontes"][60][k]
+                             for k in ("pendientes","individual","cartera")}
+        tmp=path/"summary.tmp"
+        tmp.write_text(json.dumps(snapshot),encoding="utf-8")
+        tmp.replace(path/"summary.json")
     return summary
 
 
