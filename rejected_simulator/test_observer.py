@@ -110,3 +110,10 @@ class ObserverTests(unittest.TestCase):
         with patch("market.public",side_effect=[quotes,fund]):
             self.assertEqual(process(self.db,"ZECUSDT",pending(self.db,self.now),self.now),0)
         self.assertFalse(pending(self.db,self.now))
+
+    def test_public_retry(self):
+        with patch("market.time.sleep"), patch("market.urlopen") as request:
+            request.side_effect=TimeoutError()
+            with self.assertRaises(TimeoutError):
+                public("v2/quote/contracts")
+            self.assertEqual(request.call_count,3)

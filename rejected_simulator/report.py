@@ -47,6 +47,8 @@ def report(db, now, hours=24):
         summary["horizontes"][minutes]=dict(
             pendientes=eligible-len(primary),individual=metrics(primary),
             cartera=portfolio(primary,equity),
+            carteras_por_origen={src:portfolio([r for r in primary if r["source"]==src],equity)
+                                 for src in sorted({r["source"] for r in primary})},
             grupos={k:metrics(v) for k,v in grouped.items() if k!="principales"})
     return summary
 
@@ -62,10 +64,11 @@ def publish(db,folder,now,errors):
 
 def export(db,hours):
     # One row per signal/horizon. Never attribute a virtual return to a real order.
-    query="""SELECT s.*, o.minutes,o.price,o.exit_ts,o.fill,o.reason,o.gross,o.carry,
+    query="""SELECT CASE WHEN s.ts>? THEN 'pendiente' ELSE s.status END AS estado_al_corte, s.*, o.minutes,o.price,o.exit_ts,o.fill,o.reason,o.gross,o.carry,
              o.costs,o.net,o.stress FROM classified s LEFT JOIN outcomes o ON o.id=s.id
              AND s.status NOT IN ('orden_real','incierta') WHERE ts>=? ORDER BY ts,s.id,minutes"""
-    cur=db.execute(query,(int(time.time())-hours*3600,))
+    now=int(time.time())
+    cur=db.execute(query,(now-GRACE,now-hours*3600))
     w=csv.writer(sys.stdout)
     w.writerow([c[0] for c in cur.description])
     w.writerows(cur)

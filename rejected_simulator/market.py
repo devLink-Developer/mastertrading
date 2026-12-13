@@ -1,6 +1,7 @@
 """Public BingX market data only. No authenticated endpoints."""
 import json
 import math
+import random
 import re
 import time
 from urllib.parse import urlencode
@@ -14,12 +15,17 @@ BASE = "https://open-api.bingx.com/openApi/swap/"
 def public(endpoint, **params):
     if endpoint not in ("v2/quote/contracts","v3/quote/klines","v2/quote/fundingRate"):
         raise ValueError("unknown market endpoint")
-    time.sleep(.22)
-    with urlopen(BASE+endpoint+"?"+urlencode(params), timeout=9) as response:
-        result = json.load(response)
-    if result.get("code") != 0 or not isinstance(result.get("data"),list):
-        raise ValueError("public quotes unavailable")
-    return result["data"]
+    for attempt, delay in enumerate((1, 2, 5)):
+        time.sleep(delay + random.random() * .5)
+        try:
+            with urlopen(BASE+endpoint+"?"+urlencode(params), timeout=9) as response:
+                result = json.load(response)
+            if result.get("code") != 0 or not isinstance(result.get("data"),list):
+                raise ValueError("public quotes unavailable")
+            return result["data"]
+        except (ValueError, OSError) as exc:
+            if attempt == 2 or getattr(exc,"code",None) in (403, 429):
+                raise
 
 
 def contracts(db, now):
