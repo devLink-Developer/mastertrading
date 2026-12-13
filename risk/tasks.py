@@ -218,7 +218,8 @@ def _build_performance_report(window_minutes: int) -> str:
         ),
         activity(counts),
     ]
-    return "\n".join(lines)
+    from .simulator_summary import append_simulation
+    return append_simulation("\n".join(lines), runtime.get("account_alias"))
 
 
 def _build_min_qty_risk_report_message(days: int) -> str:
