@@ -38,7 +38,7 @@ Los dos stacks de trading deben estar disponibles con sus redes y bases propias.
 sudo -n sh provision.sh
 dc build main
 dc up -d --no-build --pull never main eudy
-dc exec -T main python -m unittest test_observer
+dc exec -T -e TMPDIR=/out main python -m unittest test_observer
 dc ps
 ```
 
