@@ -1,0 +1,49 @@
+name: trading_rejected
+x-worker: &worker
+  image: mastertrading-rejected:1
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 256m
+  cpus: 0.35
+  pids_limit: 32
+  healthcheck:
+    test: ["CMD", "python", "-c", "import json,time,os; p='/out/status.json'; assert time.time()-os.stat(p).st_mtime<300 and not json.load(open(p))['errores']"]
+    interval: 30s
+    timeout: 8s
+    retries: 3
+    start_period: 120s
+  logging:
+    options:
+      max-size: "3m"
+      max-file: "3"
+services:
+  main:
+    <<: *worker
+    build: .
+    networks: [main_db]
+    environment:
+      ACCOUNT: rortigoza
+      SOURCE_DB: mastertrading
+      FIRST_ID: "6008000"
+    volumes:
+      - /var/lib/mastertrading-rejected/main/data:/out
+      - /var/lib/mastertrading-rejected/main/reader:/run/reader:ro
+  eudy:
+    <<: *worker
+    networks: [eudy_db]
+    environment:
+      ACCOUNT: eudy
+      SOURCE_DB: mastertrading_eudy
+      FIRST_ID: "6192000"
+    volumes:
+      - /var/lib/mastertrading-rejected/eudy/data:/out
+      - /var/lib/mastertrading-rejected/eudy/reader:/run/reader:ro
+networks:
+  main_db:
+    external: true
+    name: trading_bot_default
+  eudy_db:
+    external: true
+    name: trading_bot_eudy_default
