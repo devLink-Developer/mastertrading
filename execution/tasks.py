@@ -48,6 +48,7 @@ from signals.regime_mtf import (
     recommended_bias as _mtf_recommended_bias,
 )
 from signals.models import Signal, StrategyConfig
+from execution import long_pilot
 from signals.runtime_overrides import (
     get_runtime_bool,
     get_runtime_dict,
@@ -5366,6 +5367,7 @@ def _entry_quality_profile_precheck(
     current_session: str,
     sig_payload: dict[str, Any] | None,
     account_alias: str = "",
+    signal_ts: datetime | None = None,
 ) -> tuple[bool, str]:
     """Fail-closed allowlist for a deliberately narrow, evidence-backed live profile."""
     if not get_runtime_bool(
@@ -5399,7 +5401,10 @@ def _entry_quality_profile_precheck(
         and reasons.get("session") == "ny"
         and _ny_active(get_runtime_override(_NY_PILOT, None), dj_tz.now())
     )
-    if signal_session not in allowed_sessions and not ny_pilot:
+    trial_long = long_pilot.active(
+        account_alias, strategy_name, current_session, reasons.get("session"), signal_ts
+    )
+    if signal_session not in allowed_sessions and not (ny_pilot or trial_long):
         return False, f"entry_quality_profile_session:{signal_session or 'unknown'}"
 
     def _normalize_module_set(value: str) -> str:
@@ -5426,8 +5431,18 @@ def _entry_quality_profile_precheck(
     actual_module_set = _normalize_module_set(
         "+".join(_signal_active_modules(payload, strategy_name))
     )
-    if actual_module_set not in allowed_module_sets:
+    asia_pair = trial_long and current_session == "asia" and actual_module_set == "meanrev+trend"
+    if actual_module_set not in allowed_module_sets and not asia_pair:
         return False, f"entry_quality_profile_modules:{actual_module_set or 'none'}"
+
+    if trial_long:
+        matches = long_pilot.match(
+            symbol.upper(), current_session, actual_module_set,
+            _to_float(payload.get("net_score")), signal_ts,
+        )
+        if not matches:
+            return False, "entry_quality_profile_long_pilot"
+        return True, "long_pilot:" + ",".join(matches)
 
     min_net_score = get_runtime_float(
         "ENTRY_QUALITY_PROFILE_MIN_NET_SCORE",
@@ -6677,6 +6692,7 @@ def _attempt_entry_open(
 
     entry_quality_ok, entry_quality_reason = _entry_quality_profile_precheck(
         inst=inst,
+        signal_ts=sig.ts,
         account_alias=account_alias,
         strategy_name=strategy_name,
         current_session=current_session,
@@ -6692,6 +6708,10 @@ def _attempt_entry_open(
         return 0, 0.0
 
     ny_pilot = entry_quality_reason == "ny_short_pilot"
+    trial_long = entry_quality_reason.startswith("long_pilot:")
+    if trial_long and (allow_scale_entry or side != "buy" or signal_direction != "long"
+                       or total_notional != 0 or cycle_notional_added != 0):
+        return 0, 0.0
     if ny_pilot and (allow_scale_entry or side != "sell" or signal_direction != "short"):
         return 0, 0.0
 
@@ -7198,7 +7218,7 @@ def _attempt_entry_open(
         base_risk_pct = max(float(settings.RISK_PER_TRADE_PCT), 1e-9)
         qty *= (effective_risk_pct / base_risk_pct)
 
-    if ny_pilot:
+    if ny_pilot or trial_long:
         qty = min(qty, equity_usdt * 0.25 / (last_price * contract_size))
     precision_mode = getattr(adapter.client, "precisionMode", None)
     min_qty = _market_min_qty(
@@ -7468,6 +7488,13 @@ def _attempt_entry_open(
         parent_correlation_id = correlation_id
 
     with transaction.atomic():
+        if trial_long:
+            if not long_pilot.order_allowed(
+                current_session, equity_usdt, notional_order, last_price, sl_price
+            ):
+                logger.info("LONG blocked by pilot limits on %s", symbol)
+                return 0, 0.0
+            logger.info("LONG pilot attempt %s %s %s", symbol, sig.id, entry_quality_reason)
         if ny_pilot and not _ny_order_allowed(
             dj_tz.now(), equity_usdt, notional_order, last_price, sl_price
         ):
