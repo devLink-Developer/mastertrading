@@ -22,6 +22,14 @@ x-worker: &worker
       max-size: "3m"
       max-file: "3"
 services:
+  long-lab:
+    <<: *worker
+    image: mastertrading-long-lab:1
+    build: .
+    command: ["python","long_lab.py"]
+    volumes:
+      - /var/lib/mastertrading-rejected/main/data:/ledger:ro
+      - /var/lib/mastertrading-rejected/long-lab:/out
   main:
     <<: *worker
     build: .

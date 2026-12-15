@@ -3,6 +3,7 @@
 set -eu
 umask 077
 cd "$(dirname "$0")"
+install -d -m 0700 -o 65532 -g 65532 /var/lib/mastertrading-rejected/long-lab
 for a in main eudy; do
   case "$a" in
     main) container=trading_bot-postgres-1; expected=mastertrading ;;

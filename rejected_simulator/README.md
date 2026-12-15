@@ -43,3 +43,11 @@ dc ps
 ```
 
 Para actualizar el código repetir la construcción y el arranque. Para detener solo los observadores usar `dc stop main eudy`. Se conservan las bases y los archivos de acceso. No incluir el archivo reader en informes ni copias del código.
+
+## Comparación de LONG en la cuenta principal
+
+El servicio long-lab abre el historial de Main en modo de solo lectura y guarda su propio resultado en /var/lib/mastertrading-rejected/long-lab/status.json. La primera instalación requiere el directorio del servicio creado por provision.sh. Ejecutar `dc build long-lab && dc up -d --no-build long-lab` y consultar con `dc exec -T long-lab cat /out/status.json`.
+
+Cada dos minutos se comparan escenarios independientes sobre hasta 30 días de señales alloc_long ya emitidas y con resultados disponibles. Quedan excluidas las órdenes reales y las de atribución incierta. Las señales que el selector dejó neutrales no se pueden recuperar con este ensayo. Los horizontes son 15, 30 y 60 minutos. Cada cartera usa el saldo de referencia de la última lectura y los mínimos observados. media_individual_pb incluye señales repetidas y sin tamaño suficiente, en puntos básicos netos por señal.
+
+Londres usa umbral 0,40 y Nueva York 0,30 como hipótesis. La variante adaptativa estima la puntuación al variar la penalización de 0,70 a 1,00 proporcionalmente al menor avance entre BTC y el activo durante seis horas, con máximo al 1 %. Se toman 24 velas de 15 minutos cerradas antes de la señal. En Asia se compara reversión y tendencia desde 0,20 con una variante que exige BTC lateral, una vela alcista cerca del mínimo previo y recuperación en el tercio inferior del rango. Las reglas son de investigación y no envían órdenes.
