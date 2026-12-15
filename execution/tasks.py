@@ -47,7 +47,7 @@ from signals.regime_mtf import (
     consolidate_lead_state,
     recommended_bias as _mtf_recommended_bias,
 )
-from signals.models import Signal
+from signals.models import Signal, StrategyConfig
 from signals.runtime_overrides import (
     get_runtime_bool,
     get_runtime_dict,
@@ -5335,12 +5335,36 @@ def _symbol_side_health_precheck(inst: Instrument, side: str) -> tuple[bool, str
     )
 
 
+_NY_PILOT = "ENTRY_QUALITY_NY_SHORT_UNTIL"
+
+
+def _ny_active(until, now):
+    return (type(until) is int and now.timestamp() < until
+            and get_current_session(now) == "ny")
+
+
+def _ny_order_allowed(now, equity, notional, price, stop):
+    """Called inside the order transaction. Serialize attempts across workers."""
+    if not (0 < notional <= equity * 0.25 and 0 < price < stop
+            and notional * (stop - price) / price <= equity * 0.003):
+        return False
+    cfg = StrategyConfig.objects.select_for_update().filter(
+        name=_NY_PILOT, version="runtime_cfg_v1", enabled=True
+    ).first()
+    if not cfg or not _ny_active(cfg.params_json.get("value"), now):
+        return False
+    return not Order.objects.filter(
+        reduce_only=False, created_at__gte=now.replace(hour=14, minute=0, second=0, microsecond=0)
+    ).exists()
+
+
 def _entry_quality_profile_precheck(
     *,
     inst: Instrument,
     strategy_name: str,
     current_session: str,
     sig_payload: dict[str, Any] | None,
+    account_alias: str = "",
 ) -> tuple[bool, str]:
     """Fail-closed allowlist for a deliberately narrow, evidence-backed live profile."""
     if not get_runtime_bool(
@@ -5368,7 +5392,13 @@ def _entry_quality_profile_precheck(
     )
     if not allowed_sessions:
         return False, "entry_quality_profile_config_missing:allowed_sessions"
-    if signal_session not in allowed_sessions:
+    ny_pilot = (
+        signal_session == current_session == "ny" and "ny" not in allowed_sessions
+        and account_alias == "rortigoza" and strategy_name == "alloc_short"
+        and reasons.get("session") == "ny"
+        and _ny_active(get_runtime_override(_NY_PILOT, None), dj_tz.now())
+    )
+    if signal_session not in allowed_sessions and not ny_pilot:
         return False, f"entry_quality_profile_session:{signal_session or 'unknown'}"
 
     def _normalize_module_set(value: str) -> str:
@@ -5411,6 +5441,11 @@ def _entry_quality_profile_precheck(
             )
         )
     )
+    if ny_pilot:
+        signed = _to_float(payload.get("net_score"))
+        if not math.isfinite(signed) or signed > -0.35:
+            return False, "entry_quality_profile_ny_short_score"
+        return True, "ny_short_pilot"
     if net_score < min_net_score:
         return False, f"entry_quality_profile_score:{net_score:.4f}<{min_net_score:.4f}"
 
@@ -6638,6 +6673,7 @@ def _attempt_entry_open(
 
     entry_quality_ok, entry_quality_reason = _entry_quality_profile_precheck(
         inst=inst,
+        account_alias=account_alias,
         strategy_name=strategy_name,
         current_session=current_session,
         sig_payload=sig_payload if isinstance(sig_payload, dict) else {},
@@ -6649,6 +6685,10 @@ def _attempt_entry_open(
             side,
             entry_quality_reason,
         )
+        return 0, 0.0
+
+    ny_pilot = entry_quality_reason == "ny_short_pilot"
+    if ny_pilot and (allow_scale_entry or side != "sell" or signal_direction != "short"):
         return 0, 0.0
 
     symbol_health_ok, symbol_health_reason = _symbol_health_precheck(inst)
@@ -7154,6 +7194,8 @@ def _attempt_entry_open(
         base_risk_pct = max(float(settings.RISK_PER_TRADE_PCT), 1e-9)
         qty *= (effective_risk_pct / base_risk_pct)
 
+    if ny_pilot:
+        qty = min(qty, equity_usdt * 0.25 / (last_price * contract_size))
     precision_mode = getattr(adapter.client, "precisionMode", None)
     min_qty = _market_min_qty(
         market_info,
@@ -7422,6 +7464,11 @@ def _attempt_entry_open(
         parent_correlation_id = correlation_id
 
     with transaction.atomic():
+        if ny_pilot and not _ny_order_allowed(
+            dj_tz.now(), equity_usdt, notional_order, last_price, sl_price
+        ):
+            logger.info("NY short blocked by exposure, expiry or daily limit on %s", symbol)
+            return 0, 0.0
         order = Order.objects.create(
             instrument=inst,
             side=side,
