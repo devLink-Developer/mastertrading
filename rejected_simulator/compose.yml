@@ -3,6 +3,9 @@ x-worker: &worker
   image: mastertrading-rejected:1
   restart: unless-stopped
   read_only: true
+  # SQLite spills large report sorts to temporary files.
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
   mem_limit: 256m
