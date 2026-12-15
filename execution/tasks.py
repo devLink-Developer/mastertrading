@@ -5336,6 +5336,7 @@ def _symbol_side_health_precheck(inst: Instrument, side: str) -> tuple[bool, str
 
 
 _NY_PILOT = "ENTRY_QUALITY_NY_SHORT_UNTIL"
+_NY_MIN_SCORE = "ENTRY_QUALITY_NY_SHORT_MIN_NET_SCORE"
 
 
 def _ny_active(until, now):
@@ -5443,7 +5444,10 @@ def _entry_quality_profile_precheck(
     )
     if ny_pilot:
         signed = _to_float(payload.get("net_score"))
-        if not math.isfinite(signed) or signed > -0.35:
+        threshold = get_runtime_float(_NY_MIN_SCORE, 0.35)
+        if not math.isfinite(threshold) or threshold < 0.30:
+            threshold = 0.35
+        if not math.isfinite(signed) or signed > -threshold:
             return False, "entry_quality_profile_ny_short_score"
         return True, "ny_short_pilot"
     if net_score < min_net_score:
